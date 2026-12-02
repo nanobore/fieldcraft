@@ -4,7 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - 'feat/electrophoresis-*'
+      - 'release/*'
+    tags:
+      - 'win-*'
 
 permissions:
   contents: read
