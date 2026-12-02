@@ -1415,7 +1415,7 @@ impl Deck {
         match bc {
             BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
             // Refused up front (check_expressible).
-            BoundaryCondition::Temperature { .. } => {}
+            BoundaryCondition::Temperature { .. } | BoundaryCondition::ElectricPotential { .. } | BoundaryCondition::Concentration { .. } => {}
             BoundaryCondition::Symmetry { plane, .. } if plane.axis().is_none() => {
                 return Err(no("an inclined symmetry plane in an axisymmetric model with twist"));
             }
@@ -1463,6 +1463,8 @@ impl Deck {
                 }
                 // Refused up front (check_expressible).
                 BoundaryCondition::Temperature { .. }
+                | BoundaryCondition::ElectricPotential { .. }
+                | BoundaryCondition::Concentration { .. }
                 | BoundaryCondition::PerfectConductor { .. }
                 | BoundaryCondition::Conductor { .. }
                 | BoundaryCondition::WaveguidePort { .. }
@@ -1800,7 +1802,9 @@ impl Deck {
                 | Procedure::HeatTransfer { .. }
                 | Procedure::CoupledTemperatureDisplacement {}
                 | Procedure::Cavity { .. }
-                | Procedure::Driven { .. } => {
+                | Procedure::Driven { .. }
+                | Procedure::ElectricConduction {}
+                | Procedure::Electrophoresis(_) => {
                     return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
                 }
             }

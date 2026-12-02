@@ -651,8 +651,8 @@ impl Builder<'_> {
                 }
             }
             Load::HeatSource { set, .. } => self.thermal(owner, &Target::Set(set.clone()), Shape::Thermal),
-            // Inside the wall of line elements: no glyph yet.
-            Load::PipePressure { .. } => {}
+            // Inside the wall of line elements, or electric/species boundary fluxes: no glyph yet.
+            Load::PipePressure { .. } | Load::CurrentDensity { .. } | Load::SpeciesFlux { .. } => {}
         }
     }
 

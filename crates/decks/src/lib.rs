@@ -168,8 +168,14 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     for step in model.steps().iter().filter(|s| s.procedure.is_electromagnetic()) {
         out.insert(format!("step `{}`: {} steps (no deck format describes them)", step.name, step.procedure.name()));
     }
+    for step in model.steps().iter().filter(|s| s.procedure.is_electric()) {
+        out.insert(format!("step `{}`: {} steps (no deck format describes them)", step.name, step.procedure.name()));
+    }
     for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_electromagnetic()).map(|(n, _)| n) {
         out.insert(format!("boundary condition `{name}`: conductors (no deck format describes them)"));
+    }
+    for name in model.boundary_conditions().iter().filter(|(_, b)| b.is_electric()).map(|(n, _)| n) {
+        out.insert(format!("boundary condition `{name}`: electric/concentration conditions (no deck format describes them)"));
     }
     // Frictionless and cylindrical supports hold each node along directions of its own: written
     // as per-node equations or local coordinate systems later; refused rather than dropped.
@@ -181,7 +187,10 @@ pub(crate) fn thermal_items(model: &Model) -> BTreeSet<String> {
     for name in model.materials().iter().filter(|(_, m)| m.electromagnetic.is_some()).map(|(n, _)| n) {
         out.insert(format!("material `{name}`: electromagnetic properties (no deck format describes them)"));
     }
-    for (name, load) in model.loads().iter().filter(|(_, l)| l.is_thermal() || matches!(l, Load::Temperature { .. })) {
+    for name in model.materials().iter().filter(|(_, m)| m.electric.is_some() || m.gel.is_some()).map(|(n, _)| n) {
+        out.insert(format!("material `{name}`: electric/gel properties (no deck format describes them)"));
+    }
+    for (name, load) in model.loads().iter().filter(|(_, l)| l.is_thermal() || l.is_electric() || matches!(l, Load::Temperature { .. })) {
         out.insert(format!("load `{name}`: {} loads (not written to decks yet)", load.kind()));
     }
     for (name, field) in model.initial_fields() {

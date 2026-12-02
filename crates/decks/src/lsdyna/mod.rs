@@ -397,7 +397,13 @@ fn plan<'a>(model: &'a Model, r: &Resolved) -> Result<Plan<'a>> {
                     ));
                 }
                 // In thermal_items.
-                Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {}
+                Load::SurfaceFlux { .. }
+                | Load::Convection { .. }
+                | Load::Radiation { .. }
+                | Load::HeatSource { .. }
+                | Load::Temperature { .. }
+                | Load::CurrentDensity { .. }
+                | Load::SpeciesFlux { .. } => {}
             }
         }
     }
@@ -1048,7 +1054,9 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
         | Procedure::CoupledTemperatureDisplacement {}
         | Procedure::Buckle { .. }
         | Procedure::Cavity { .. }
-        | Procedure::Driven { .. } => {
+        | Procedure::Driven { .. }
+        | Procedure::ElectricConduction {}
+        | Procedure::Electrophoresis(_) => {
             return Err(Error::Unsupported { format: FORMAT, what: format!("step `{}`: {} steps", step.name, step.procedure.name()) });
         }
     }
@@ -1108,7 +1116,13 @@ fn write_step(d: &mut Deck, model: &Model, r: &Resolved, plan: &Plan, step: &Ste
                 Load::BodyForce { .. } => return Err(broken(format!("load `{name}`: a body force"))),
                 Load::Centrifugal { .. } => return Err(broken(format!("load `{name}`: a centrifugal load"))),
                 Load::PipePressure { .. } => return Err(broken(format!("load `{name}`: a pipe pressure"))),
-                Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => {
+                Load::SurfaceFlux { .. }
+                | Load::Convection { .. }
+                | Load::Radiation { .. }
+                | Load::HeatSource { .. }
+                | Load::Temperature { .. }
+                | Load::CurrentDensity { .. }
+                | Load::SpeciesFlux { .. } => {
                     return Err(broken(format!("load `{name}`: a {} load", load.kind())));
                 }
             }

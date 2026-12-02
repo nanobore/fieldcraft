@@ -785,8 +785,13 @@ impl<'m> Deck<'m> {
                     OutputVariable::ReactionForce => "SPCFORCES",
                     OutputVariable::Stress => "STRESS",
                     OutputVariable::Strain => "STRAIN",
-                    // Heat transfer and electromagnetic steps are refused (thermal_items).
-                    OutputVariable::Temperature | OutputVariable::HeatFlux | OutputVariable::ElectricField => continue,
+                    // Heat transfer, electromagnetic and electric/electrophoresis steps are refused (thermal_items).
+                    OutputVariable::Temperature
+                    | OutputVariable::HeatFlux
+                    | OutputVariable::ElectricField
+                    | OutputVariable::ElectricPotential
+                    | OutputVariable::CurrentDensity
+                    | OutputVariable::Concentration => continue,
                 };
                 let _ = writeln!(out, "  {request} = ALL");
             }
@@ -1054,7 +1059,9 @@ impl<'m> Deck<'m> {
                 | Load::Convection { .. }
                 | Load::Radiation { .. }
                 | Load::HeatSource { .. }
-                | Load::Temperature { .. } => {}
+                | Load::Temperature { .. }
+                | Load::CurrentDensity { .. }
+                | Load::SpeciesFlux { .. } => {}
             }
         }
         for (sid, loads) in &self.combinations {

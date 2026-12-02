@@ -114,6 +114,8 @@ impl<'a> SolvedRef<'a> {
             SolvedRef::Explicit(_) => 3,
             SolvedRef::Fluid(_) => 4,
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Cavity(_)) => 5,
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Electric(_)) => 6,
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Electrophoresis(_)) => 7,
         }
     }
 
@@ -126,6 +128,8 @@ impl<'a> SolvedRef<'a> {
             SolvedRef::Explicit(r) => codec::encode_into(r, out),
             SolvedRef::Fluid(r) => codec::encode_into(r, out),
             SolvedRef::Implicit(fieldcraft_solver::StepResult::Cavity(r)) => codec::encode_into(r, out),
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Electric(r)) => codec::encode_into(r, out),
+            SolvedRef::Implicit(fieldcraft_solver::StepResult::Electrophoresis(r)) => codec::encode_into(r, out),
         }
     }
 }
@@ -349,6 +353,8 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
             3 => Solved::Explicit(codec::decode(payload).map_err(damaged)?),
             4 => Solved::Fluid(Box::new(codec::decode(payload).map_err(damaged)?)),
             5 => Solved::Implicit(fieldcraft_solver::StepResult::Cavity(codec::decode(payload).map_err(damaged)?)),
+            6 => Solved::Implicit(fieldcraft_solver::StepResult::Electric(codec::decode(payload).map_err(damaged)?)),
+            7 => Solved::Implicit(fieldcraft_solver::StepResult::Electrophoresis(codec::decode(payload).map_err(damaged)?)),
             k => return invalid(format!("{PART}: step `{name}` has a result of unknown kind {k}")),
         };
         if result.step() != name {
@@ -456,6 +462,38 @@ fn check_ref(r: SolvedRef<'_>) -> std::result::Result<(), String> {
                 lengths(h.nodes.len(), &[("a temperature frame", f.len(), false)])?;
             }
             lengths(h.nodes.len(), &[("the heat flux", h.flux.len(), true), ("the reaction", h.reaction.len(), true)])
+        }
+        SolvedRef::Implicit(S::Electric(e)) => {
+            if !ascending(&e.nodes) {
+                return Err("its nodes do not ascend".into());
+            }
+            lengths(
+                e.nodes.len(),
+                &[
+                    ("the electric potential", e.potential.len(), false),
+                    ("the electric field", e.electric_field.len(), false),
+                    ("the current density", e.current_density.len(), false),
+                    ("the Joule heating", e.joule_heating.len(), false),
+                    ("the reaction current", e.reaction_current.len(), false),
+                ],
+            )
+        }
+        SolvedRef::Implicit(S::Electrophoresis(ep)) => {
+            if !ascending(&ep.nodes) {
+                return Err("its nodes do not ascend".into());
+            }
+            if ep.electric.nodes != ep.nodes {
+                return Err("electric sub-result nodes do not match electrophoresis nodes".into());
+            }
+            for sp in &ep.species {
+                if sp.frames.len() != ep.times.len() {
+                    return Err(format!("species `{}` has {} frames for {} times", sp.name, sp.frames.len(), ep.times.len()));
+                }
+                for f in &sp.frames {
+                    lengths(ep.nodes.len(), &[("a concentration frame", f.len(), false)])?;
+                }
+            }
+            Ok(())
         }
         SolvedRef::Explicit(e) => {
             if !ascending(&e.nodes) || !ascending(&e.elements) {

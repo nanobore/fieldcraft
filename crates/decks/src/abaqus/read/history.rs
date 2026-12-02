@@ -575,6 +575,10 @@ fn boundary_identity(boundary: &BoundaryCondition) -> String {
             format!("displacement:{values}:{}", target_key(target))
         }
         BoundaryCondition::Temperature { target, value } => format!("temperature:{:016x}:{}", value.to_bits(), target_key(target)),
+        BoundaryCondition::ElectricPotential { target, value } => format!("electric_potential:{:016x}:{}", value.to_bits(), target_key(target)),
+        BoundaryCondition::Concentration { target, species, value } => {
+            format!("concentration:{species}:{:016x}:{}", value.to_bits(), target_key(target))
+        }
     }
 }
 
@@ -1340,6 +1344,12 @@ mod tests {
                 BoundaryCondition::Frictionless { target } => format!("frictionless:{:?}", roundtrip_target_nodes(model, target)),
                 BoundaryCondition::Cylindrical { target, origin, axis, radial, axial, tangential } => {
                     format!("cylindrical:{origin:?}:{axis:?}:{radial:?}:{axial:?}:{tangential:?}:{:?}", roundtrip_target_nodes(model, target))
+                }
+                BoundaryCondition::ElectricPotential { target, value } => {
+                    format!("electric_potential:{:?}:{value:?}", roundtrip_target_nodes(model, target))
+                }
+                BoundaryCondition::Concentration { target, species, value } => {
+                    format!("concentration:{species}:{:?}:{value:?}", roundtrip_target_nodes(model, target))
                 }
             })
             .collect()
@@ -2200,7 +2210,9 @@ mod tests {
                     | BoundaryCondition::Conductor { .. }
                     | BoundaryCondition::WaveguidePort { .. }
                     | BoundaryCondition::Frictionless { .. }
-                    | BoundaryCondition::Cylindrical { .. } => {
+                    | BoundaryCondition::Cylindrical { .. }
+                    | BoundaryCondition::ElectricPotential { .. }
+                    | BoundaryCondition::Concentration { .. } => {
                         continue;
                     }
                 };
