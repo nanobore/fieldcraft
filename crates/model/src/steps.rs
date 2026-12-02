@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::electrophoresis::{InitialConcentration, MAX_SPECIES, REFERENCE_TEMPERATURE, Species};
 use crate::fluid_zones::curve_value;
 use crate::{Error, Friction, Model, Result, check_name, context, finite, positive, require};
 
@@ -170,6 +171,112 @@ pub enum Procedure {
     /// materials and follower pressure. Loads and prescribed displacements are the step's load
     /// factor times their values: a ramp from 0 to 1, or the step's load path.
     NonlinearStatic(NonlinearStatic),
+    /// Steady ohmic electric conduction: −∇·(σ ∇φ) = 0 in 2D or 3D, giving electric potential φ,
+    /// electric field E = −∇φ, current density J = σ E, electrode currents and volumetric Joule
+    /// heating Q = J · E.
+    ElectricConduction {},
+    /// Electrophoresis and dilute ion/macromolecule migration in 2D or 3D: solves ohmic electric
+    /// conduction −∇·(σ ∇φ) = 0 and transports each species by steady or transient SUPG
+    /// drift–diffusion ∂c/∂t + ∇·(−D ∇c + (μ(|E|) + μ_eof) E c) = 0.
+    Electrophoresis(Electrophoresis),
+}
+
+/// Time-integration settings for a transient electrophoresis step (generalized trapezoidal θ
+/// method, unconditionally stable for θ ∈ [0.5, 1]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElectrophoresisTransient {
+    /// Duration of the step, s.
+    pub end_time: f64,
+    /// Target time step Δt, s (n = ⌈end_time / increment⌉ equal steps, capped at
+    /// [`MAX_HEAT_INCREMENTS`]).
+    pub increment: f64,
+    /// Integration weight θ ∈ [0.5, 1]: 1 backward Euler (default), 0.5 Crank–Nicolson.
+    #[serde(default = "default_theta")]
+    pub theta: f64,
+    /// Maximum number of concentration frames to retain evenly over the run (including t = 0 and
+    /// `end_time`).
+    #[serde(default = "default_electrophoresis_frames")]
+    pub frames: u32,
+}
+
+fn default_electrophoresis_frames() -> u32 {
+    20
+}
+
+/// Most frames an electrophoresis step records.
+pub const MAX_ELECTROPHORESIS_FRAMES: u32 = 5_000;
+
+impl ElectrophoresisTransient {
+    pub fn validate(&self) -> Result<()> {
+        let end = positive("end time", self.end_time)?;
+        let dt = positive("time increment", self.increment)?;
+        if end / dt > MAX_HEAT_INCREMENTS {
+            return Err(Error::Invalid(format!("a transient electrophoresis step takes at most {MAX_HEAT_INCREMENTS} increments, got {}", end / dt)));
+        }
+        if !(0.5..=1.0).contains(&self.theta) {
+            return Err(Error::Invalid(format!("θ is in [0.5, 1] (unconditionally stable), got {}", self.theta)));
+        }
+        if !(1..=MAX_ELECTROPHORESIS_FRAMES).contains(&self.frames) {
+            return Err(Error::Invalid(format!("an electrophoresis step writes 1 to {MAX_ELECTROPHORESIS_FRAMES} frames, got {}", self.frames)));
+        }
+        Ok(())
+    }
+}
+
+/// Settings of an electrophoresis step (Tier 1: ohmic electric field + multi-species dilute
+/// drift–diffusion with optional field-dependent gel mobility, electroosmosis, and Joule heating).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Electrophoresis {
+    /// Migrating chemical or macromolecular species (DNA fragments, ions, proteins, dyes).
+    pub species: Vec<Species>,
+    /// Transient time integration; `None` solves steady drift–diffusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<ElectrophoresisTransient>,
+    /// Include the medium's electroosmotic mobility μ_eof in species velocity v = (μ + μ_eof) E.
+    #[serde(default = "yes")]
+    pub electroosmotic: bool,
+    /// Compute volumetric Joule heating Q = σ |E|² and total electrical power dissipated.
+    #[serde(default = "yes")]
+    pub joule_heating: bool,
+    /// Operating temperature in kelvin (default 298.15 K / 25 °C).
+    #[serde(default = "default_electrophoresis_temperature")]
+    pub temperature: f64,
+}
+
+fn default_electrophoresis_temperature() -> f64 {
+    REFERENCE_TEMPERATURE
+}
+
+impl Electrophoresis {
+    pub fn sets(&self) -> impl Iterator<Item = &str> {
+        self.species.iter().filter_map(|s| match &s.initial {
+            InitialConcentration::Set { set, .. } => Some(set.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.species.is_empty() {
+            return Err(Error::Invalid("an electrophoresis step needs at least one species".into()));
+        }
+        if self.species.len() > MAX_SPECIES {
+            return Err(Error::Invalid(format!("an electrophoresis step takes at most {MAX_SPECIES} species, got {}", self.species.len())));
+        }
+        let mut names = BTreeSet::new();
+        for sp in &self.species {
+            sp.validate()?;
+            if !names.insert(sp.name.as_str()) {
+                return Err(Error::Invalid(format!("duplicate species `{}` in electrophoresis step", sp.name)));
+            }
+        }
+        if let Some(tr) = &self.transient {
+            tr.validate()?;
+        }
+        positive("temperature", self.temperature)?;
+        Ok(())
+    }
 }
 
 /// The collision operator of a lattice Boltzmann fluid step.
@@ -1223,6 +1330,8 @@ impl Procedure {
             Procedure::NonlinearStatic(_) => "nonlinear_static",
             Procedure::Cavity { .. } => "cavity",
             Procedure::Driven { .. } => "driven",
+            Procedure::ElectricConduction {} => "electric_conduction",
+            Procedure::Electrophoresis(_) => "electrophoresis",
         }
     }
 
@@ -1234,15 +1343,34 @@ impl Procedure {
         }
     }
 
-    /// Whether the procedure solves for the motion of the solids (not pure heat transfer or
-    /// fluid flow).
+    /// Whether the procedure solves for the motion of the solids (not pure heat transfer,
+    /// fluid flow, electromagnetic or electric/electrophoresis steps).
     pub fn is_structural(&self) -> bool {
-        !matches!(self, Procedure::HeatTransfer { .. } | Procedure::Fluid { .. } | Procedure::Cavity { .. } | Procedure::Driven { .. })
+        !matches!(
+            self,
+            Procedure::HeatTransfer { .. }
+                | Procedure::Fluid { .. }
+                | Procedure::Cavity { .. }
+                | Procedure::Driven { .. }
+                | Procedure::ElectricConduction {}
+                | Procedure::Electrophoresis(_)
+        )
     }
 
-    /// Whether the procedure solves for the electric field.
+    /// Whether the procedure solves for the high-frequency electromagnetic field.
     pub fn is_electromagnetic(&self) -> bool {
         matches!(self, Procedure::Cavity { .. } | Procedure::Driven { .. })
+    }
+
+    /// Whether the procedure solves for electric potential / ohmic conduction (with or without
+    /// ion/species transport).
+    pub fn is_electric(&self) -> bool {
+        matches!(self, Procedure::ElectricConduction {} | Procedure::Electrophoresis(_))
+    }
+
+    /// Whether the procedure transports chemical/macromolecular species.
+    pub fn is_electrophoresis(&self) -> bool {
+        matches!(self, Procedure::Electrophoresis(_))
     }
 
     /// Whether the procedure solves for temperatures.
@@ -1261,7 +1389,11 @@ impl Procedure {
             Procedure::ExplicitDynamic(e) => Some(e),
             _ => None,
         };
-        explicit.into_iter().flat_map(ExplicitDynamic::sets)
+        let ep = match self {
+            Procedure::Electrophoresis(e) => Some(e),
+            _ => None,
+        };
+        explicit.into_iter().flat_map(ExplicitDynamic::sets).chain(ep.into_iter().flat_map(Electrophoresis::sets))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1270,6 +1402,9 @@ impl Procedure {
         }
         if let Procedure::NonlinearStatic(n) = self {
             return n.validate();
+        }
+        if let Procedure::Electrophoresis(e) = self {
+            return e.validate();
         }
         if let Procedure::Fluid { end_time, steps, time_step, frames, magic, sigma, ref steady, inlet_ramp, .. } = *self {
             if let Some(st) = steady {
@@ -1361,6 +1496,14 @@ impl Procedure {
             Procedure::Fluid { .. } => BTreeSet::new(),
             Procedure::HeatTransfer { .. } => [OutputVariable::Temperature, OutputVariable::HeatFlux].into_iter().collect(),
             Procedure::Cavity { .. } | Procedure::Driven { .. } => [OutputVariable::ElectricField].into_iter().collect(),
+            Procedure::ElectricConduction {} => {
+                [OutputVariable::ElectricPotential, OutputVariable::ElectricField, OutputVariable::CurrentDensity].into_iter().collect()
+            }
+            Procedure::Electrophoresis(_) => {
+                [OutputVariable::ElectricPotential, OutputVariable::ElectricField, OutputVariable::CurrentDensity, OutputVariable::Concentration]
+                    .into_iter()
+                    .collect()
+            }
             Procedure::CoupledTemperatureDisplacement {} => {
                 OutputVariable::ALL.into_iter().chain([OutputVariable::Temperature, OutputVariable::HeatFlux]).collect()
             }
@@ -1382,8 +1525,14 @@ pub enum OutputVariable {
     Temperature,
     /// Heat flux at the integration points (heat transfer).
     HeatFlux,
-    /// The electric field of each mode (electromagnetic steps).
+    /// The electric field (electromagnetic, electric conduction and electrophoresis steps).
     ElectricField,
+    /// Nodal electric potential φ (electric conduction and electrophoresis steps).
+    ElectricPotential,
+    /// Electric current density J = σ E (electric conduction and electrophoresis steps).
+    CurrentDensity,
+    /// Nodal species concentration c_i (electrophoresis steps).
+    Concentration,
 }
 
 impl OutputVariable {
@@ -1401,6 +1550,9 @@ impl OutputVariable {
             OutputVariable::Temperature => "temperature",
             OutputVariable::HeatFlux => "heat_flux",
             OutputVariable::ElectricField => "electric_field",
+            OutputVariable::ElectricPotential => "electric_potential",
+            OutputVariable::CurrentDensity => "current_density",
+            OutputVariable::Concentration => "concentration",
         }
     }
 
@@ -1408,7 +1560,9 @@ impl OutputVariable {
     pub fn computed_by(self, procedure: &Procedure) -> bool {
         match self {
             OutputVariable::Temperature | OutputVariable::HeatFlux => procedure.is_thermal(),
-            OutputVariable::ElectricField => procedure.is_electromagnetic(),
+            OutputVariable::ElectricField => procedure.is_electromagnetic() || procedure.is_electric(),
+            OutputVariable::ElectricPotential | OutputVariable::CurrentDensity => procedure.is_electric(),
+            OutputVariable::Concentration => procedure.is_electrophoresis(),
             _ => procedure.is_structural(),
         }
     }

@@ -130,6 +130,12 @@ pub enum Load {
         #[serde(default)]
         external: f64,
     },
+    /// Normal electric current density J_n (A/m²) entering the set's boundary faces (3D) or edges
+    /// (2D), in electric conduction and electrophoresis steps.
+    CurrentDensity { set: String, density: f64 },
+    /// Normal inward molar/mass flux of `species` entering the set's boundary faces (3D) or edges
+    /// (2D), in electrophoresis steps.
+    SpeciesFlux { set: String, species: String, flux: f64 },
 }
 
 /// The centrifugal acceleration ω² r at `x` of a rotation at `angular_velocity` about the axis
@@ -161,6 +167,8 @@ impl Load {
             Load::HeatSource { .. } => "heat_source",
             Load::Temperature { .. } => "temperature",
             Load::PipePressure { .. } => "pipe_pressure",
+            Load::CurrentDensity { .. } => "current_density",
+            Load::SpeciesFlux { .. } => "species_flux",
         }
     }
 
@@ -168,6 +176,11 @@ impl Load {
     /// heat transfer and coupled temperature–displacement steps.
     pub fn is_thermal(&self) -> bool {
         matches!(self, Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. })
+    }
+
+    /// Whether it is an electric conduction or species transport load.
+    pub fn is_electric(&self) -> bool {
+        matches!(self, Load::CurrentDensity { .. } | Load::SpeciesFlux { .. })
     }
 
     /// The set the load acts on, if any.
@@ -181,7 +194,9 @@ impl Load {
             | Load::Convection { set, .. }
             | Load::Radiation { set, .. }
             | Load::HeatSource { set, .. }
-            | Load::PipePressure { set, .. } => Some(set),
+            | Load::PipePressure { set, .. }
+            | Load::CurrentDensity { set, .. }
+            | Load::SpeciesFlux { set, .. } => Some(set),
             Load::Gravity { set, .. } | Load::Centrifugal { set, .. } => set.as_deref(),
         }
     }
@@ -241,6 +256,19 @@ impl Load {
                 finite("external pressure", *external)?;
                 if *internal == 0.0 && *external == 0.0 {
                     return Err(Error::Invalid("a pipe pressure needs an internal or an external pressure that is not zero".into()));
+                }
+                return Ok(());
+            }
+            Load::CurrentDensity { density, .. } => {
+                if finite("current density", *density)? == 0.0 {
+                    return Err(Error::Invalid("a current density must not be zero".into()));
+                }
+                return Ok(());
+            }
+            Load::SpeciesFlux { species, flux, .. } => {
+                crate::check_name("species", species)?;
+                if finite("species flux", *flux)? == 0.0 {
+                    return Err(Error::Invalid("a species flux must not be zero".into()));
                 }
                 return Ok(());
             }

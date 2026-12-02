@@ -17,6 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::curves::TemperatureDependent;
+use crate::electrophoresis::{Electric, GelKind};
 use crate::pvt::Pvt;
 use crate::{Error, Model, Result, context, finite, insert_new, nonnegative, not_in_use, positive, remove_existing, replace_existing};
 
@@ -668,6 +669,13 @@ pub struct Material {
     /// Properties that follow the temperature ([`crate::curves`]); each table needs its constant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature_dependent: Option<TemperatureDependent>,
+    /// Electrical conduction and electroosmotic properties (electric conduction and
+    /// electrophoresis steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electric: Option<Electric>,
+    /// Gel sieving matrix metadata (agarose, native PAGE, SDS-PAGE) for electrophoresis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gel: Option<GelKind>,
 }
 
 impl Material {
@@ -678,11 +686,19 @@ impl Material {
             && self.thermal.is_none()
             && self.pvt.is_none()
             && self.electromagnetic.is_none()
+            && self.electric.is_none()
+            && self.gel.is_none()
         {
             return Err(Error::Invalid(
-                "a material needs elastic constants, a density, fluid behaviour, thermal properties, PVT behaviour or electromagnetic properties"
+                "a material needs elastic constants, a density, fluid behaviour, thermal properties, PVT behaviour, electromagnetic properties or electrical/gel properties"
                     .into(),
             ));
+        }
+        if let Some(el) = &self.electric {
+            el.validate()?;
+        }
+        if let Some(gel) = self.gel {
+            gel.validate()?;
         }
         if let Some(em) = &self.electromagnetic {
             em.validate()?;

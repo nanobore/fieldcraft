@@ -164,7 +164,9 @@ impl Model {
                     | B::Conductor { target, .. }
                     | B::WaveguidePort { target, .. }
                     | B::Frictionless { target }
-                    | B::Cylindrical { target, .. }) = b;
+                    | B::Cylindrical { target, .. }
+                    | B::ElectricPotential { target, .. }
+                    | B::Concentration { target, .. }) = b;
                     swap_target(target, kind, from, to);
                 }
                 for l in self.loads.values_mut() {
@@ -178,7 +180,9 @@ impl Model {
                         | L::Convection { set: s, .. }
                         | L::Radiation { set: s, .. }
                         | L::HeatSource { set: s, .. }
-                        | L::PipePressure { set: s, .. } => {
+                        | L::PipePressure { set: s, .. }
+                        | L::CurrentDensity { set: s, .. }
+                        | L::SpeciesFlux { set: s, .. } => {
                             if set {
                                 swap(s, from, to);
                             }
@@ -301,6 +305,13 @@ impl Model {
                 }
                 if let Some(m) = &mut e.mass_scaling {
                     swap_opt(&mut m.set, from, to);
+                }
+            }
+            if let Procedure::Electrophoresis(ep) = &mut step.procedure {
+                for sp in &mut ep.species {
+                    if let crate::InitialConcentration::Set { set, .. } = &mut sp.initial {
+                        swap(set, from, to);
+                    }
                 }
             }
         }

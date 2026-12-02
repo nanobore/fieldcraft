@@ -29,6 +29,11 @@ const PRESSURE: Dimension = Dimension::new(-1, 1, -2, 0);
 const ENERGY: Dimension = Dimension::new(2, 1, -2, 0);
 const POWER: Dimension = Dimension::new(2, 1, -3, 0);
 const FREQUENCY: Dimension = Dimension::new(0, 0, -1, 0);
+const CURRENT: Dimension = Dimension::CURRENT;
+const VOLTAGE: Dimension = Dimension::with_current(2, 1, -3, 0, -1);
+const CONDUCTANCE: Dimension = Dimension::with_current(-2, -1, 3, 0, 2);
+const RESISTANCE: Dimension = Dimension::with_current(2, 1, -3, 0, -2);
+const CHARGE: Dimension = Dimension::with_current(0, 0, 1, 0, 1);
 
 /// A named unit: its spellings (the first is the canonical symbol), dimension, the size of one
 /// unit in SI as `mantissa × 10^exp10` (prefixes are exact powers of ten, so `t/mm³` is exactly
@@ -108,6 +113,20 @@ const ATOMS: &[Atom] = &[
     ten(&["W"], POWER, 0),
     ten(&["mW"], POWER, -3),
     ten(&["kW"], POWER, 3),
+    // Electrical.
+    ten(&["A"], CURRENT, 0),
+    ten(&["mA"], CURRENT, -3),
+    ten(&["µA", "μA", "uA"], CURRENT, -6),
+    ten(&["V"], VOLTAGE, 0),
+    ten(&["mV"], VOLTAGE, -3),
+    ten(&["kV"], VOLTAGE, 3),
+    ten(&["S"], CONDUCTANCE, 0),
+    ten(&["mS"], CONDUCTANCE, -3),
+    ten(&["µS", "μS", "uS"], CONDUCTANCE, -6),
+    ten(&["Ω", "Ohm", "ohm"], RESISTANCE, 0),
+    ten(&["kΩ", "kOhm"], RESISTANCE, 3),
+    ten(&["MΩ", "MOhm"], RESISTANCE, 6),
+    ten(&["C"], CHARGE, 0),
     // Dimensionless: angles and ratios.
     angle(&["rad"], ONE, 1.0),
     angle(&["deg", "°"], ONE, std::f64::consts::PI / 180.0),

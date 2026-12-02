@@ -43,6 +43,7 @@ mod convert;
 pub mod curves;
 pub mod datums;
 pub mod discrete;
+pub mod electrophoresis;
 pub mod fluid_zones;
 pub mod fluids;
 pub mod geometry;
@@ -73,13 +74,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 pub use amplitudes::{Amplitude, AmplitudePoint, MAX_AMPLITUDE_POINTS, MAX_PERIODIC_TERMS, PeriodicTerm};
-pub use bcs::{BoundaryCondition, Dofs, MAX_PORTS, Symmetry, TEMPERATURE_DOF, Target};
+pub use bcs::{BoundaryCondition, Dofs, ELECTRIC_POTENTIAL_DOF, MAX_PORTS, Symmetry, TEMPERATURE_DOF, Target};
 pub use check::{Diagnostic, Resolved, ResolvedSet, Severity};
 pub use constraints::{Coupling, CouplingKind, ReferencePoint};
 pub use contact::{Contact, ContactSurfaces, Friction, InitialPenetration};
 pub use curves::{TableRange, TemperatureDependent, TemperatureTable};
 pub use datums::{Datum, Partition};
 pub use discrete::{Direction, Mass, PointMass, ResolvedDirection, ResolvedMass, ResolvedSpring, Spring};
+pub use electrophoresis::{
+    BOLTZMANN, BufferInfo, BufferPreset, DNA_FREE_MOBILITY, ELEMENTARY_CHARGE, Electric, FARADAY, GAS_CONSTANT, GelKind, InitialConcentration,
+    IonPreset, LadderPreset, MAX_SPECIES, MobilityLaw, REFERENCE_TEMPERATURE, SDS_PROTEIN_FREE_MOBILITY, Species, agarose_pore_radius_nm,
+    dna_agarose_diffusivity, dna_page_diffusivity, dna_radius_of_gyration_nm, gel_material, sds_protein_diffusivity,
+};
 pub use fluid_zones::{Axis, Fan, FanDirection, PorousZone, Resistance};
 pub use fluids::{
     AbsorbingLayer, BoxFace, BoxFaces, BoxThermalFaces, ConductingSolid, FaceCondition, FluidBoundary, FluidDomain, FluidThermal, FreeSurface,
@@ -106,10 +112,10 @@ pub use seeds::{Bias, BiasToward, Divisions, Seed, SeedConstraint};
 pub use sets::Set;
 pub use sizes::{SizeControl, SizeRegion};
 pub use steps::{
-    ArcConstraint, ArcLength, Averaging, BulkViscosity, Collision, DEFAULT_HRR_SIGMA, DisplacementLimit, ExplicitDynamic, FlowMonitor, Hourglass,
-    HourglassKind, HrrSigma, Imperfection, InitialVelocity, MAX_HZ, MAX_LOAD_PATH_POINTS, MAX_LOAD_PATHS, MAX_NONLINEAR_INCREMENTS,
-    MAX_NONLINEAR_ITERATIONS, MassScaling, NonlinearStatic, OutputVariable, Procedure, RigidWall, Steady, Step, StepInputs, StressRate, Tolerances,
-    Transient, Turbulence, WallModel, WallTreatment,
+    ArcConstraint, ArcLength, Averaging, BulkViscosity, Collision, DEFAULT_HRR_SIGMA, DisplacementLimit, Electrophoresis, ElectrophoresisTransient,
+    ExplicitDynamic, FlowMonitor, Hourglass, HourglassKind, HrrSigma, Imperfection, InitialVelocity, MAX_HZ, MAX_LOAD_PATH_POINTS, MAX_LOAD_PATHS,
+    MAX_NONLINEAR_INCREMENTS, MAX_NONLINEAR_ITERATIONS, MassScaling, NonlinearStatic, OutputVariable, Procedure, RigidWall, Steady, Step, StepInputs,
+    StressRate, Tolerances, Transient, Turbulence, WallModel, WallTreatment,
 };
 pub use tie::Tie;
 pub use units::DisplaySystem;

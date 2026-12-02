@@ -203,14 +203,23 @@ impl Load {
                 | Load::BodyForce { .. }
                 | Load::SurfaceFlux { .. }
                 | Load::HeatSource { .. }
+                | Load::CurrentDensity { .. }
+                | Load::SpeciesFlux { .. }
         )
     }
 }
 
 impl BoundaryCondition {
-    /// Whether an amplitude can scale it: a prescribed displacement or temperature.
+    /// Whether an amplitude can scale it: a prescribed displacement, temperature, electric
+    /// potential or concentration.
     pub fn takes_amplitude(&self) -> bool {
-        matches!(self, BoundaryCondition::Displacement { .. } | BoundaryCondition::Temperature { .. })
+        matches!(
+            self,
+            BoundaryCondition::Displacement { .. }
+                | BoundaryCondition::Temperature { .. }
+                | BoundaryCondition::ElectricPotential { .. }
+                | BoundaryCondition::Concentration { .. }
+        )
     }
 }
 

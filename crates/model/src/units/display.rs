@@ -88,6 +88,13 @@ const TABLE: &[Row] = {
         (Q::ThermalContactResistance, ["m²·K/W", "mm²·K/mW", "mm²·K/kW", "mm²·K/W", "in·s·°F/lbf"]),
         (Q::HeatFlux, ["W/m²", "mW/mm²", "kW/mm²", "W/mm²", "lbf/(in·s)"]),
         (Q::HeatGeneration, ["W/m³", "mW/mm³", "kW/mm³", "W/mm³", "lbf/(in²·s)"]),
+        (Q::ElectricCurrent, ["A", "A", "A", "A", "A"]),
+        (Q::ElectricPotential, ["V", "V", "V", "V", "V"]),
+        (Q::ElectricField, ["V/m", "V/m", "V/m", "V/m", "V/m"]),
+        (Q::ElectricConductivity, ["S/m", "S/m", "S/m", "S/m", "S/m"]),
+        (Q::CurrentDensity, ["A/m²", "A/m²", "A/m²", "A/m²", "A/m²"]),
+        (Q::Diffusivity, ["m²/s", "mm²/s", "mm²/ms", "mm²/ms", "in²/s"]),
+        (Q::ElectrophoreticMobility, ["m²/(V·s)", "m²/(V·s)", "m²/(V·s)", "m²/(V·s)", "m²/(V·s)"]),
     ]
 };
 
@@ -331,8 +338,16 @@ mod tests {
             let (l, m, t, th) = (base(Quantity::Length), base(Quantity::Mass), base(Quantity::Time), base(Quantity::TemperatureDifference));
             for &q in Quantity::ALL {
                 let d = q.dimension();
+                let u = Unit::parse(preset.symbol(q)).unwrap();
+                assert_eq!(u.dimension(), d, "{preset:?} {q:?}: dimension mismatch");
+                if d.current != 0 {
+                    // Electrical quantities display in SI electrical units (V, A, S/m, …) in every
+                    // preset rather than deriving non-standard imperial/tonne currents.
+                    assert!(u.is_si(), "{preset:?} {q:?}: {} is not SI", preset.symbol(q));
+                    continue;
+                }
                 let want = l.powi(d.length.into()) * m.powi(d.mass.into()) * t.powi(d.time.into()) * th.powi(d.temperature.into());
-                let got = Unit::parse(preset.symbol(q)).unwrap().factor();
+                let got = u.factor();
                 assert!((got - want).abs() <= 1e-12 * want, "{preset:?} {q:?}: {} is {got}, the base units give {want}", preset.symbol(q));
             }
         }

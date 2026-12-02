@@ -285,6 +285,12 @@ pub enum BoundaryCondition {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tangential: Option<f64>,
     },
+    /// A prescribed electric potential φ (volts, degree of freedom [`ELECTRIC_POTENTIAL_DOF`]) at
+    /// the target set's nodes, in electric conduction and electrophoresis steps.
+    ElectricPotential { target: Target, value: f64 },
+    /// A prescribed concentration of one species (`species`) at the target set's nodes, in
+    /// electrophoresis steps.
+    Concentration { target: Target, species: String, value: f64 },
 }
 
 fn one() -> f64 {
@@ -566,6 +572,9 @@ pub const MAX_PORTS: u32 = 64;
 /// The model's number of the temperature degree of freedom (the deck formats' convention).
 pub const TEMPERATURE_DOF: u8 = 11;
 
+/// The model's number of the electric potential degree of freedom (Abaqus/CAE convention: DOF 9).
+pub const ELECTRIC_POTENTIAL_DOF: u8 = 9;
+
 impl BoundaryCondition {
     pub fn target(&self) -> &Target {
         match self {
@@ -577,16 +586,19 @@ impl BoundaryCondition {
             | BoundaryCondition::Conductor { target, .. }
             | BoundaryCondition::WaveguidePort { target, .. }
             | BoundaryCondition::Frictionless { target }
-            | BoundaryCondition::Cylindrical { target, .. } => target,
+            | BoundaryCondition::Cylindrical { target, .. }
+            | BoundaryCondition::ElectricPotential { target, .. }
+            | BoundaryCondition::Concentration { target, .. } => target,
         }
     }
 
-    /// The constrained structural degrees of freedom (1–6); none for a temperature, and none for a
-    /// frictionless or cylindrical support, which holds directions of its own
-    /// ([`BoundaryCondition::held_directions`]).
+    /// The constrained structural degrees of freedom (1–6); none for a temperature, electric
+    /// potential, concentration, electromagnetic wall, or directional support.
     pub fn dofs(&self) -> Dofs {
         match self {
             BoundaryCondition::Temperature { .. }
+            | BoundaryCondition::ElectricPotential { .. }
+            | BoundaryCondition::Concentration { .. }
             | BoundaryCondition::PerfectConductor { .. }
             | BoundaryCondition::Conductor { .. }
             | BoundaryCondition::WaveguidePort { .. }
@@ -601,13 +613,14 @@ impl BoundaryCondition {
     }
 
     /// Whether it drives the model on its own, as a load does: a non-zero prescribed
-    /// displacement (a cylindrical support's too) or a non-zero prescribed temperature (a support
-    /// only holds).
+    /// displacement (a cylindrical support's too), temperature, electric potential or concentration.
     pub fn drives(&self) -> bool {
         match self {
             BoundaryCondition::Displacement { values, .. } => values.iter().flatten().any(|v| *v != 0.0),
             BoundaryCondition::Cylindrical { radial, axial, tangential, .. } => [radial, axial, tangential].into_iter().flatten().any(|v| *v != 0.0),
-            BoundaryCondition::Temperature { value, .. } => *value != 0.0,
+            BoundaryCondition::Temperature { value, .. }
+            | BoundaryCondition::ElectricPotential { value, .. }
+            | BoundaryCondition::Concentration { value, .. } => *value != 0.0,
             BoundaryCondition::Fixed { .. }
             | BoundaryCondition::Frictionless { .. }
             | BoundaryCondition::Symmetry { .. }
@@ -620,6 +633,11 @@ impl BoundaryCondition {
     /// Whether it prescribes temperatures (rather than motion).
     pub fn is_thermal(&self) -> bool {
         matches!(self, BoundaryCondition::Temperature { .. })
+    }
+
+    /// Whether it prescribes electric potential or species concentration.
+    pub fn is_electric(&self) -> bool {
+        matches!(self, BoundaryCondition::ElectricPotential { .. } | BoundaryCondition::Concentration { .. })
     }
 
     /// Whether it holds translations along directions of its own at each node (a frictionless or
@@ -648,12 +666,16 @@ impl BoundaryCondition {
         matches!(self, BoundaryCondition::PerfectConductor { .. } | BoundaryCondition::Conductor { .. } | BoundaryCondition::WaveguidePort { .. })
     }
 
-    /// The prescribed value of a constrained degree of freedom (1–6, or [`TEMPERATURE_DOF`]);
-    /// `None` when it is free.
+    /// The prescribed value of a constrained degree of freedom (1–6, [`TEMPERATURE_DOF`] or
+    /// [`ELECTRIC_POTENTIAL_DOF`]); `None` when it is free.
     pub fn value(&self, dof: u8) -> Option<f64> {
         match self {
             BoundaryCondition::Temperature { value, .. } => (dof == TEMPERATURE_DOF).then_some(*value),
-            BoundaryCondition::PerfectConductor { .. } | BoundaryCondition::Conductor { .. } | BoundaryCondition::WaveguidePort { .. } => None,
+            BoundaryCondition::ElectricPotential { value, .. } => (dof == ELECTRIC_POTENTIAL_DOF).then_some(*value),
+            BoundaryCondition::Concentration { .. }
+            | BoundaryCondition::PerfectConductor { .. }
+            | BoundaryCondition::Conductor { .. }
+            | BoundaryCondition::WaveguidePort { .. } => None,
             // Their directions are not global degrees of freedom.
             BoundaryCondition::Frictionless { .. } | BoundaryCondition::Cylindrical { .. } => None,
             BoundaryCondition::Displacement { values, .. } => values.get(usize::from(dof).checked_sub(1)?).copied().flatten(),
@@ -704,6 +726,19 @@ impl BoundaryCondition {
             finite("temperature", *value)?;
             if let Target::ReferencePoint(r) = target {
                 return Err(Error::Invalid(format!("reference points have no temperature (`{r}`); prescribe it on a set")));
+            }
+        }
+        if let BoundaryCondition::ElectricPotential { target, value } = self {
+            finite("electric potential", *value)?;
+            if let Target::ReferencePoint(r) = target {
+                return Err(Error::Invalid(format!("reference points have no electric potential (`{r}`); prescribe it on a set")));
+            }
+        }
+        if let BoundaryCondition::Concentration { target, species, value } = self {
+            crate::check_name("species", species)?;
+            crate::nonnegative("concentration", *value)?;
+            if let Target::ReferencePoint(r) = target {
+                return Err(Error::Invalid(format!("reference points have no concentration (`{r}`); prescribe it on a set")));
             }
         }
         if let BoundaryCondition::Displacement { values, .. } = self {

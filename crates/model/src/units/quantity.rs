@@ -40,6 +40,10 @@ const fn d(length: i8, mass: i8, time: i8, temperature: i8) -> Dimension {
     Dimension::new(length, mass, time, temperature)
 }
 
+const fn de(length: i8, mass: i8, time: i8, temperature: i8, current: i8) -> Dimension {
+    Dimension::with_current(length, mass, time, temperature, current)
+}
+
 quantities! {
     Dimensionless = "dimensionless", d(0, 0, 0, 0), "1";
     Angle = "angle", d(0, 0, 0, 0), "rad";
@@ -89,6 +93,13 @@ quantities! {
     ThermalContactResistance = "thermal_contact_resistance", d(0, -1, 3, 1), "m²·K/W";
     HeatFlux = "heat_flux", d(0, 1, -3, 0), "W/m²";
     HeatGeneration = "heat_generation", d(-1, 1, -3, 0), "W/m³";
+    ElectricCurrent = "electric_current", de(0, 0, 0, 0, 1), "A";
+    ElectricPotential = "electric_potential", de(2, 1, -3, 0, -1), "V";
+    ElectricField = "electric_field", de(1, 1, -3, 0, -1), "V/m";
+    ElectricConductivity = "electric_conductivity", de(-3, -1, 3, 0, 2), "S/m";
+    CurrentDensity = "current_density", de(-2, 0, 0, 0, 1), "A/m²";
+    Diffusivity = "diffusivity", d(2, 0, -1, 0), "m²/s";
+    ElectrophoreticMobility = "electrophoretic_mobility", de(0, -1, 2, 0, 1), "m²/(V·s)";
 }
 
 impl Quantity {

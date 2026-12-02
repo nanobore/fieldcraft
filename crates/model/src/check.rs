@@ -390,7 +390,9 @@ impl Model {
                     | Procedure::HeatTransfer { transient: None }
                     | Procedure::CoupledTemperatureDisplacement {}
                     | Procedure::Cavity { .. }
-                    | Procedure::Driven { .. } => {
+                    | Procedure::Driven { .. }
+                    | Procedure::ElectricConduction {}
+                    | Procedure::Electrophoresis(_) => {
                         return None;
                     }
                 };
@@ -461,6 +463,18 @@ impl Model {
             for &m in &used {
                 if thermal(m).and_then(|t| t.expansion).is_none() {
                     d.warning(format!("material `{m}`"), "has no expansion coefficient, so temperatures do not strain it");
+                }
+            }
+        }
+
+        // Electric conduction and electrophoresis need electrical conductivity in every material in use.
+        for s in self.steps.iter().filter(|s| s.procedure.is_electric()) {
+            for &m in &used {
+                if self.materials.get(m).is_some_and(|m| m.electric.is_none()) {
+                    d.error(
+                        format!("material `{m}`"),
+                        format!("has no electrical properties (`electric`), and step `{}` conducts electric current", s.name),
+                    );
                 }
             }
         }
@@ -738,14 +752,44 @@ impl Model {
                         );
                     }
                 }
+                Procedure::ElectricConduction {} | Procedure::Electrophoresis(_) => {
+                    let has_potential = s
+                        .boundary_conditions
+                        .iter()
+                        .filter_map(|b| self.boundary_conditions.get(b))
+                        .any(|b| matches!(b, BoundaryCondition::ElectricPotential { .. }));
+                    if !has_potential {
+                        d.warning(&subject, "no electric_potential boundary condition is active, so the voltage reference is undetermined");
+                    }
+                    if let Procedure::Electrophoresis(ep) = &s.procedure {
+                        let species_names: BTreeSet<&str> = ep.species.iter().map(|sp| sp.name.as_str()).collect();
+                        for b_name in &s.boundary_conditions {
+                            if let Some(BoundaryCondition::Concentration { species, .. }) = self.boundary_conditions.get(b_name)
+                                && !species_names.contains(species.as_str())
+                            {
+                                d.error(&subject, format!("boundary condition `{b_name}` prescribes species `{species}`, which is not in this step"));
+                            }
+                        }
+                        for l_name in &s.loads {
+                            if let Some(Load::SpeciesFlux { species, .. }) = self.loads.get(l_name)
+                                && !species_names.contains(species.as_str())
+                            {
+                                d.error(&subject, format!("load `{l_name}` applies flux to species `{species}`, which is not in this step"));
+                            }
+                        }
+                    }
+                }
             }
             for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(|l| l.is_thermal() && !s.procedure.is_thermal())) {
                 d.warning(&subject, format!("heat load `{l}` has no effect in a {} step", s.procedure.name()));
             }
+            for l in s.loads.iter().filter(|l| self.loads.get(*l).is_some_and(|l| l.is_electric() && !s.procedure.is_electric())) {
+                d.warning(&subject, format!("electric/transport load `{l}` has no effect in a {} step", s.procedure.name()));
+            }
             // A free body is a natural case of transient dynamics (flight, impact); heat transfer
-            // has no rigid motion.
+            // and electric steps have no rigid motion.
             if s.procedure.is_structural()
-                && s.boundary_conditions.iter().filter_map(|b| self.boundary_conditions.get(b)).all(BoundaryCondition::is_thermal)
+                && s.boundary_conditions.iter().filter_map(|b| self.boundary_conditions.get(b)).all(|b| b.is_thermal() || b.is_electric())
                 && !s.procedure.is_dynamic()
             {
                 d.warning(&subject, "no boundary condition is active, so the model is free to move as a rigid body");
@@ -759,10 +803,13 @@ impl Model {
                 | Procedure::NonlinearStatic(_)
                 | Procedure::Buckle { .. }
                 | Procedure::HeatTransfer { transient: None }
-                | Procedure::CoupledTemperatureDisplacement {} => true,
+                | Procedure::CoupledTemperatureDisplacement {}
+                | Procedure::ElectricConduction {}
+                | Procedure::Electrophoresis(crate::Electrophoresis { transient: None, .. }) => true,
                 // Timed, or loads and prescribed values do not act.
                 Procedure::ExplicitDynamic(_)
                 | Procedure::HeatTransfer { transient: Some(_) }
+                | Procedure::Electrophoresis(crate::Electrophoresis { transient: Some(_), .. })
                 | Procedure::Frequency { .. }
                 | Procedure::Cavity { .. }
                 | Procedure::Driven { .. }
@@ -1161,7 +1208,13 @@ impl Model {
             // A 2D model has no pipes, which the load's own check reports.
             Load::PipePressure { .. } => true,
             // Scalars.
-            Load::SurfaceFlux { .. } | Load::Convection { .. } | Load::Radiation { .. } | Load::HeatSource { .. } | Load::Temperature { .. } => true,
+            Load::SurfaceFlux { .. }
+            | Load::Convection { .. }
+            | Load::Radiation { .. }
+            | Load::HeatSource { .. }
+            | Load::Temperature { .. }
+            | Load::CurrentDensity { .. }
+            | Load::SpeciesFlux { .. } => true,
             Load::Centrifugal { point, axis, .. } => {
                 let ok = if extent == Some(Extent::Revolved) {
                     axis[0] == 0.0 && axis[2] == 0.0 && point[0] == 0.0 && point[2] == 0.0

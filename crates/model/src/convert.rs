@@ -35,6 +35,8 @@ impl Quantities for Material {
             pvt,
             phase_change,
             temperature_dependent,
+            electric,
+            gel: _,
         } = self;
         match elastic {
             Some(Elastic::Isotropic { young, poisson: _ }) => f(Q::Pressure, young),
@@ -148,6 +150,13 @@ impl Quantities for Material {
                 f(q, v);
             }
         }
+        if let Some(crate::Electric { conductivity, permittivity: _, electroosmotic_mobility }) = electric {
+            match conductivity {
+                Directional::Isotropic(v) => f(Q::ElectricConductivity, v),
+                Directional::Orthotropic(v) => each(v, Q::ElectricConductivity, f),
+            }
+            f(Q::ElectrophoreticMobility, electroosmotic_mobility);
+        }
     }
 }
 
@@ -258,6 +267,8 @@ impl Quantities for BoundaryCondition {
                 }
             }
             BoundaryCondition::Temperature { target: _, value } => f(Q::Temperature, value),
+            BoundaryCondition::ElectricPotential { target: _, value } => f(Q::ElectricPotential, value),
+            BoundaryCondition::Concentration { target: _, species: _, value: _ } => {}
             BoundaryCondition::Frictionless { target: _ } => {}
             // The axis's direction is a ratio; its point and the held displacements are lengths.
             BoundaryCondition::Cylindrical { target: _, origin, axis: _, radial, axial, tangential } => {
@@ -295,6 +306,8 @@ impl Quantities for Load {
                 f(Q::Pressure, internal);
                 f(Q::Pressure, external);
             }
+            Load::CurrentDensity { set: _, density } => f(Q::CurrentDensity, density),
+            Load::SpeciesFlux { set: _, species: _, flux: _ } => {}
         }
     }
 }
@@ -505,6 +518,35 @@ impl Quantities for Step {
                     f(Q::Time, end_time);
                     f(Q::Time, increment);
                     f(Q::Temperature, initial_temperature);
+                }
+            }
+            Procedure::ElectricConduction {} => {}
+            Procedure::Electrophoresis(ep) => {
+                if let Some(tr) = &mut ep.transient {
+                    f(Q::Time, &mut tr.end_time);
+                    f(Q::Time, &mut tr.increment);
+                }
+                f(Q::Temperature, &mut ep.temperature);
+                for sp in &mut ep.species {
+                    f(Q::Diffusivity, &mut sp.diffusivity);
+                    match &mut sp.mobility {
+                        crate::MobilityLaw::Constant { mobility } => f(Q::ElectrophoreticMobility, mobility),
+                        crate::MobilityLaw::FergusonOgston { mu0, .. }
+                        | crate::MobilityLaw::DnaAgarose { mu0, .. }
+                        | crate::MobilityLaw::DnaPage { mu0, .. }
+                        | crate::MobilityLaw::SdsPageProtein { mu0, .. } => f(Q::ElectrophoreticMobility, mu0),
+                    }
+                    match &mut sp.initial {
+                        crate::InitialConcentration::Gaussian { center, sigma, .. } => {
+                            each(center, Q::Length, f);
+                            each(sigma, Q::Length, f);
+                        }
+                        crate::InitialConcentration::Box { min, max, .. } => {
+                            each(min, Q::Length, f);
+                            each(max, Q::Length, f);
+                        }
+                        crate::InitialConcentration::Uniform { .. } | crate::InitialConcentration::Set { .. } => {}
+                    }
                 }
             }
             Procedure::NonlinearStatic(n) => {
