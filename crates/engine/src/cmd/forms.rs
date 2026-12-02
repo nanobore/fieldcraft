@@ -3310,6 +3310,7 @@ pub const SAMPLE: &[Field] = &[choice(
         ("bracket-hex", "Hex-meshed bracket"),
         ("crank-arm", "Bicycle crank arm"),
         ("crank-mirror", "Mirrored crank arm"),
+        ("dna-ladder", "DNA 100 bp ladder (agarose)"),
     ],
 )
 .help("The sample model to open.")

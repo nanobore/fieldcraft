@@ -160,6 +160,14 @@ pub const SAMPLES: &[Sample] = &[
         prepare: Some(crank_prepare),
         script: crank_arm,
     },
+    Sample {
+        name: "dna-ladder",
+        label: "DNA 100 bp Ladder (Agarose)",
+        about: "A 60 mm 1% agarose gel channel in 1x TAE buffer at 30 V (5 V/cm): transient 7-band 100–1500 bp DNA ladder separation, ready to solve",
+        design: None,
+        prepare: None,
+        script: |_| dna_ladder(),
+    },
 ];
 
 /// The sample called `name`.
@@ -685,6 +693,50 @@ fn crank_faces(bodies: &[Shape]) -> [Vec<Value>; 2] {
     [spindle, pedal]
 }
 
+/// A 60 × 8 × 4 mm 1% agarose gel channel in 1× TAE buffer with 0 V cathode and 30 V anode
+/// (5 V/cm): a transient 7-band DNA 100 bp ladder electrophoresis step, ready to solve.
+pub fn dna_ladder() -> Value {
+    json!([
+        {
+            "command": "mesh.block",
+            "params": {
+                "body": "AgaroseChannel",
+                "kind": "hex8",
+                "corners": [
+                    [0.0, 0.0, 0.0],
+                    [60.0, 0.0, 0.0],
+                    [60.0, 8.0, 0.0],
+                    [0.0, 8.0, 0.0],
+                    [0.0, 0.0, 4.0],
+                    [60.0, 0.0, 4.0],
+                    [60.0, 8.0, 4.0],
+                    [0.0, 8.0, 4.0]
+                ],
+                "divisions": [60, 2, 1],
+                "faces": {"6": "cathode", "4": "anode"}
+            }
+        },
+        {"command": "model.set.create", "params": {"name": "gel", "geometry": [{"body": "AgaroseChannel"}]}},
+        {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "cathode"}]}},
+        {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "anode"}]}},
+        {"command": "model.material.gel", "params": {"name": "Agarose1pct_TAE", "buffer": "1x-TAE", "gel": {"type": "agarose", "concentration_percent": 1.0}}},
+        {"command": "model.section.create", "params": {"name": "GelSection", "set": "gel", "material": "Agarose1pct_TAE", "kind": {"type": "solid"}}},
+        {"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "anode_30V", "type": "electric_potential", "target": {"set": "anode"}, "value": 30.0}},
+        {
+            "command": "model.electrophoresis.ladder",
+            "params": {
+                "name": "DNA_100bp_Run",
+                "ladder": "dna-100bp",
+                "gel": {"type": "agarose", "concentration_percent": 1.0},
+                "well": {"type": "gaussian", "center": [8.0, 4.0, 2.0], "sigma": [0.8, 0.0, 0.0], "amplitude": 1.0},
+                "transient": {"end_time": 2400.0, "increment": 30.0, "theta": 0.5, "frames": 16},
+                "boundary_conditions": ["cathode_0V", "anode_30V"]
+            }
+        }
+    ])
+}
+
 /// Six times the signed volume of the tetrahedron `p[0..4]` (positive when p3 lies on the side
 /// p0 → p1 → p2 turns counter-clockwise around).
 fn signed_volume(p: &[[f64; 3]]) -> f64 {
@@ -729,6 +781,19 @@ mod tests {
             volume += v;
         }
         assert!((volume - 15.0f64.powi(3)).abs() < 1e-9, "{volume}");
+    }
+
+    #[test]
+    fn the_dna_ladder_sample_opens_and_separates_bands() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-ladder"})).unwrap();
+        let out = s.execute("solve.electrophoresis", &json!({"step": "DNA_100bp_Run"})).unwrap();
+        let species = out["species"].as_array().unwrap();
+        assert_eq!(species.len(), 7);
+        // Display units are mm: 100 bp should migrate farthest (~49 mm), 1500 bp slowest (~24 mm).
+        let x_100 = species[0]["final_centroid"][0].as_f64().unwrap();
+        let x_1500 = species[6]["final_centroid"][0].as_f64().unwrap();
+        assert!(x_100 > 45.0 && x_1500 > 20.0 && x_100 - x_1500 > 20.0, "x_100={x_100} mm, x_1500={x_1500} mm");
     }
 
     #[test]
