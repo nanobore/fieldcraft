@@ -47,11 +47,27 @@ pub enum DofKind {
     E1,
     /// The second (an edge's gradient function, a face's second function).
     E2,
+    /// Electric potential φ (volts, DOF 9).
+    Phi,
+    /// Scalar species concentration c (electrophoresis / transport).
+    C,
 }
 
 impl DofKind {
-    pub const ALL: [DofKind; 10] =
-        [DofKind::Ux, DofKind::Uy, DofKind::Uz, DofKind::Rx, DofKind::Ry, DofKind::Rz, DofKind::T, DofKind::P, DofKind::E1, DofKind::E2];
+    pub const ALL: [DofKind; 12] = [
+        DofKind::Ux,
+        DofKind::Uy,
+        DofKind::Uz,
+        DofKind::Rx,
+        DofKind::Ry,
+        DofKind::Rz,
+        DofKind::T,
+        DofKind::P,
+        DofKind::E1,
+        DofKind::E2,
+        DofKind::Phi,
+        DofKind::C,
+    ];
 
     /// Position in [`DofKind::ALL`].
     pub const fn index(self) -> usize {
@@ -79,12 +95,13 @@ impl DofKind {
     }
 
     /// The model's and decks' 1-based number: 1–3 translations, 4–6 rotations, 8 pressure,
-    /// 11 temperature; `None` for the unknowns of edges and faces, which have none.
+    /// 9 electric potential, 11 temperature; `None` for edge/face fields and species concentrations.
     pub fn number(self) -> Option<u8> {
         match self {
             DofKind::T => Some(11),
+            DofKind::Phi => Some(9),
             DofKind::P => Some(8),
-            DofKind::E1 | DofKind::E2 => None,
+            DofKind::E1 | DofKind::E2 | DofKind::C => None,
             k => Some(k.index() as u8 + 1),
         }
     }
@@ -107,6 +124,8 @@ impl DofKind {
             DofKind::P => "pressure",
             DofKind::E1 => "its first field unknown",
             DofKind::E2 => "its second field unknown",
+            DofKind::Phi => "electric potential",
+            DofKind::C => "concentration",
         }
     }
 
@@ -137,6 +156,10 @@ impl DofSet {
     pub const FIELD: DofSet = DofSet(DofKind::E1.bit());
     /// E1, E2: the edges and faces of a second-order one.
     pub const FIELDS: DofSet = DofSet(DofKind::E1.bit() | DofKind::E2.bit());
+    /// Phi: electric potential at a node.
+    pub const ELECTRIC_POTENTIAL: DofSet = DofSet(DofKind::Phi.bit());
+    /// C: species concentration at a node.
+    pub const CONCENTRATION: DofSet = DofSet(DofKind::C.bit());
 
     pub const fn of(kinds: &[DofKind]) -> DofSet {
         let mut bits = 0;
