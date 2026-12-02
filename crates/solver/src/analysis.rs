@@ -795,6 +795,8 @@ pub enum StepResult {
     Heat(crate::heat::HeatResult),
     Cavity(crate::cavity::CavityResult),
     Buckling(crate::buckle::BucklingResult),
+    Electric(crate::electrophoresis::ElectricResult),
+    Electrophoresis(crate::electrophoresis::ElectrophoresisResult),
 }
 
 impl StepResult {
@@ -805,6 +807,8 @@ impl StepResult {
             StepResult::Heat(r) => &r.step,
             StepResult::Cavity(r) => &r.step,
             StepResult::Buckling(r) => &r.step,
+            StepResult::Electric(r) => &r.step,
+            StepResult::Electrophoresis(r) => &r.step,
         }
     }
 
@@ -815,6 +819,8 @@ impl StepResult {
             StepResult::Heat(r) => &r.nodes,
             StepResult::Cavity(r) => &r.nodes,
             StepResult::Buckling(r) => &r.nodes,
+            StepResult::Electric(r) => &r.nodes,
+            StepResult::Electrophoresis(r) => &r.nodes,
         }
     }
 
@@ -828,7 +834,7 @@ impl StepResult {
             StepResult::Static(r) => r.reference_points.iter().position(|p| p.label == label),
             StepResult::Frequency(r) => r.reference_points.iter().position(|p| p.1 == label),
             StepResult::Buckling(r) => r.reference_points.iter().position(|p| p.1 == label),
-            StepResult::Heat(_) | StepResult::Cavity(_) => None,
+            StepResult::Heat(_) | StepResult::Cavity(_) | StepResult::Electric(_) | StepResult::Electrophoresis(_) => None,
         }
         .map(Location::Point)
     }

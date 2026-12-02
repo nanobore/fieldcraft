@@ -36,6 +36,8 @@ pub mod contact;
 pub mod discrete;
 pub mod driven;
 pub mod eigen;
+pub mod electrophoresis;
+pub mod gmres;
 pub mod heat;
 pub mod ldlt;
 pub mod nonlinear;
@@ -52,6 +54,7 @@ pub use analysis::{
 pub use buckle::{Buckling, BucklingResult, solve_buckle};
 pub use cavity::{CavityMode, CavityResult, solve_cavity};
 pub use driven::{DrivenField, DrivenPoint, DrivenResult, PortMode, solve_driven, solve_driven_fields};
+pub use electrophoresis::{ElectricResult, ElectrodeCurrent, ElectrophoresisResult, SpeciesResult, solve_electric, solve_electrophoresis};
 pub use heat::{HeatResult, solve_heat};
 pub use nonlinear::solve_nonlinear;
 

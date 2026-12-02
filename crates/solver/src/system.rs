@@ -1237,6 +1237,7 @@ pub fn loads(model: &Model, resolved: &Resolved, mesh: &Mesh, step: &Step, activ
                     }
                 }
             }
+            Load::CurrentDensity { .. } | Load::SpeciesFlux { .. } => {}
         }
     }
     Ok(f)
