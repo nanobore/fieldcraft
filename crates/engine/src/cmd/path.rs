@@ -102,6 +102,24 @@ fn pick(result: &StepResult, field: Field, p: &Value) -> Result<Pick> {
             }
         }
         Kind::Fluid(_) => return Err(EngineError::invalid("step", "path plots currently interpolate solid nodal fields; fluid fields are per cell")),
+        Kind::Electric(_) => {
+            if mode.is_some() {
+                return Err(EngineError::invalid("mode", "electric results have no modes"));
+            }
+            if frame.is_some() {
+                return Err(EngineError::invalid("frame", "electric conduction results have no frames"));
+            }
+        }
+        Kind::Electrophoresis(ep) => {
+            if mode.is_some() {
+                return Err(EngineError::invalid("mode", "electrophoresis results have no modes"));
+            }
+            let last = ep.times.len().saturating_sub(1);
+            let k = frame.unwrap_or(last);
+            if k > last {
+                return Err(EngineError::invalid("frame", format!("must be from 0 to {last}")));
+            }
+        }
     }
     if !Field::available(result).any(|f| f == field) {
         return Err(EngineError::invalid("field", "field is not available for this solved step"));

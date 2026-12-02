@@ -814,6 +814,8 @@ fn export_vtu(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Kind::Explicit(e) => frames(e.frames.len(), "field frames")?,
         Kind::Heat(h) => frames(h.frames.len(), "temperatures")?,
+        Kind::Electric(_) => vec![State::Final],
+        Kind::Electrophoresis(ep) => frames(ep.times.len(), "concentration frames")?,
     };
     if states.len() > MAX_VTU_FILES {
         return Err(EngineError::Params(format!("step `{step}` has {} frames; at most {MAX_VTU_FILES} files are written", states.len())));
@@ -1046,6 +1048,33 @@ fn vtu_fields(
             if k + 1 == h.frames.len() && !h.flux.is_empty() {
                 add("heat_flux", point, 3, spread(nodes, &h.nodes, &h.flux), false);
             }
+            data.push(("time", time));
+            time
+        }
+        (Kind::Electric(e), _) => {
+            add("electric_potential", point, 1, spread(nodes, &e.nodes, &scalars(&e.potential)), false);
+            add("electric_field", point, 3, spread(nodes, &e.nodes, &e.electric_field), false);
+            add("current_density", point, 3, spread(nodes, &e.nodes, &e.current_density), false);
+            add("joule_heating", point, 1, spread(nodes, &e.nodes, &scalars(&e.joule_heating)), false);
+            0.0
+        }
+        (Kind::Electrophoresis(ep), State::Frame(k)) => {
+            let time = crate::results::shown(Q::Time, ep.times.get(k).copied().unwrap_or(0.0), display);
+            add("electric_potential", point, 1, spread(nodes, &ep.nodes, &scalars(&ep.electric.potential)), false);
+            add("electric_field", point, 3, spread(nodes, &ep.nodes, &ep.electric.electric_field), false);
+            add("current_density", point, 3, spread(nodes, &ep.nodes, &ep.electric.current_density), false);
+            add("joule_heating", point, 1, spread(nodes, &ep.nodes, &scalars(&ep.electric.joule_heating)), false);
+            let mut total = vec![0.0; ep.nodes.len()];
+            for sp in &ep.species {
+                if let Some(frame) = sp.frames.get(k) {
+                    let field_name = format!("concentration_{}", sp.name);
+                    add(&field_name, point, 1, spread(nodes, &ep.nodes, &scalars(frame)), false);
+                    for (dst, &v) in total.iter_mut().zip(frame) {
+                        *dst += v;
+                    }
+                }
+            }
+            add("concentration", point, 1, spread(nodes, &ep.nodes, &scalars(&total)), false);
             data.push(("time", time));
             time
         }

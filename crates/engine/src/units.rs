@@ -494,6 +494,10 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/transition_temperature", Dim::Temperature),
         ],
     ),
+    (
+        "model.material.gel",
+        &[("/conductivity", Dim::Of(Quantity::ElectricConductivity)), ("/electroosmotic_mobility", Dim::Of(Quantity::ElectrophoreticMobility))],
+    ),
     ("solve.static", STATIC),
     ("solve.nonlinear", NONLINEAR),
     (
@@ -507,6 +511,31 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/heat_flows/loads/*/heat", Dim::Power),
             ("/heat_flows/reactions", Dim::Power),
             ("/heat_flows/imbalance", Dim::Power),
+        ],
+    ),
+    (
+        "solve.electric",
+        &[
+            ("/min_potential/value", Dim::Of(Quantity::ElectricPotential)),
+            ("/max_potential/value", Dim::Of(Quantity::ElectricPotential)),
+            ("/electrodes/*/voltage", Dim::Of(Quantity::ElectricPotential)),
+            ("/electrodes/*/current", Dim::Of(Quantity::ElectricCurrent)),
+            ("/total_power", Dim::Power),
+        ],
+    ),
+    (
+        "solve.electrophoresis",
+        &[
+            ("/end_time", Dim::Time),
+            ("/min_potential/value", Dim::Of(Quantity::ElectricPotential)),
+            ("/max_potential/value", Dim::Of(Quantity::ElectricPotential)),
+            ("/electrodes/*/voltage", Dim::Of(Quantity::ElectricPotential)),
+            ("/electrodes/*/current", Dim::Of(Quantity::ElectricCurrent)),
+            ("/total_power", Dim::Power),
+            ("/species/*/initial_centroid", Dim::Length),
+            ("/species/*/final_centroid", Dim::Length),
+            ("/species/*/final_spread", Dim::Length),
+            ("/species/*/peak_position", Dim::Length),
         ],
     ),
     ("solve.cavity", &[("/modes/*/frequency", Dim::Hertz)]),

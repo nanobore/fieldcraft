@@ -107,7 +107,7 @@ impl Plot {
             Kind::Cavity(c) => {
                 c.modes.get(self.pick.mode.checked_sub(1)?).map(|m| (self.pick.mode, mode_value(false, 0.0, m.frequency, &self.units)))
             }
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => None,
         }
     }
 
@@ -121,6 +121,7 @@ impl Plot {
                 (frames.len(), &|k| frames.get(k).map(|f| f.load_factor))
             }
             Kind::Heat(h) if h.times.len() > 1 => (h.times.len(), &|k| h.times.get(k).copied()),
+            Kind::Electrophoresis(ep) if ep.times.len() > 1 => (ep.times.len(), &|k| ep.times.get(k).copied()),
             Kind::Fluid(f) => (f.frames.len(), &|k| f.frames.get(k).map(|f| f.time)),
             _ => return None,
         };
@@ -180,9 +181,10 @@ pub fn panel_active(session: &Session) -> bool {
 /// explicit and nonlinear frames keep playing. Heat-only plots do not advance frames.
 pub fn frame(view: &ResultsView, result: &StepResult, now: f64) -> Option<u64> {
     let plays = match result.kind() {
-        // A temperature field and a cavity mode's field magnitude are drawn as they are.
-        Kind::Heat(_) | Kind::Cavity(_) => false,
+        // A temperature field, an electric field and a cavity mode's field magnitude are drawn as they are.
+        Kind::Heat(_) | Kind::Cavity(_) | Kind::Electric(_) => false,
         Kind::Fluid(_) => true,
+        Kind::Electrophoresis(ep) => ep.times.len() > 1,
         Kind::Explicit(_) => view.deformed || view.contour.is_some(),
         Kind::Static(r) if r.nonlinear.is_some() => view.deformed || view.contour.is_some(),
         Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) => view.deformed || view.contour.is_some_and(|f| !f.is_thermal()),
@@ -200,7 +202,7 @@ pub fn swing(result: &StepResult, frame: Option<u64>) -> f64 {
         // A nonlinear step plays its increments' frames.
         Kind::Static(r) if r.nonlinear.is_some() => 1.0,
         Kind::Static(_) => 0.5 * (1.0 - a.cos()),
-        Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => 1.0,
+        Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => 1.0,
     }
 }
 

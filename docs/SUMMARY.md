@@ -25,6 +25,7 @@
   - [Natural frequencies](manual/structural/frequency.md)
   - [Linear buckling](manual/structural/buckling.md)
   - [Heat transfer](manual/structural/heat-transfer.md)
+  - [Electric conduction and electrophoresis](manual/electrophoresis.md)
   - [Nonlinear static](manual/structural/nonlinear-static.md)
   - [Explicit dynamics](manual/structural/explicit-dynamics.md)
   - [Element library](manual/structural/elements.md)

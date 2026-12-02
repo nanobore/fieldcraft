@@ -24,6 +24,8 @@ pub(crate) fn is_solve(id: &str) -> bool {
             | "solve.frequency"
             | "solve.cavity"
             | "solve.buckle"
+            | "solve.electric"
+            | "solve.electrophoresis"
             | "solve.explicit"
             | "solve.fluid"
     )

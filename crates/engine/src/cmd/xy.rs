@@ -137,6 +137,8 @@ pub fn plottable(r: &StepResult) -> Vec<Field> {
         Kind::Explicit(_) => Field::available(r).collect(),
         Kind::Heat(_) => vec![Field::Temperature],
         Kind::Cavity(_) => Field::available(r).collect(),
+        Kind::Electric(_) => Vec::new(),
+        Kind::Electrophoresis(_) => vec![Field::Concentration],
         Kind::Fluid(_) => Vec::new(),
     }
 }
@@ -207,6 +209,8 @@ fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Val
             }
             Kind::Explicit(e) => (e.frames.len(), true, Box::new(move |i| e.frames.get(i).map_or(f64::NAN, |f| f.time))),
             Kind::Heat(h) => (h.frames.len(), true, Box::new(move |i| h.times.get(i).copied().unwrap_or(f64::NAN))),
+            Kind::Electrophoresis(ep) => (ep.times.len(), true, Box::new(move |i| ep.times.get(i).copied().unwrap_or(f64::NAN))),
+            Kind::Electric(_) => return Err(y_error(format!("step `{step}` is steady electric conduction: one state, nothing to plot against"))),
             Kind::Frequency(FrequencyResult { modes, .. }) | Kind::Buckling(BucklingResult { modes, .. }) => {
                 (modes.len(), false, Box::new(|i| i as f64 + 1.0))
             }
@@ -420,8 +424,9 @@ fn natural(step: &str, r: &StepResult) -> Result<Axis> {
         Kind::Static(_) => Err(EngineError::Params(format!(
             "step `{step}` is a linear static step: one state, nothing to plot against (a nonlinear static step keeps a frame per increment)"
         ))),
-        Kind::Explicit(_) | Kind::Heat(_) => Ok(Axis::Time),
+        Kind::Explicit(_) | Kind::Heat(_) | Kind::Electrophoresis(_) => Ok(Axis::Time),
         Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_) => Ok(Axis::Mode),
+        Kind::Electric(_) => Err(EngineError::Params(format!("step `{step}` is steady electric conduction: one state, nothing to plot against"))),
         Kind::Fluid(_) => Err(EngineError::Params(format!("step `{step}` is a fluid step: it has no series to plot yet"))),
     }
 }

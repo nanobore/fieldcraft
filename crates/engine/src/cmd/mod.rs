@@ -9,6 +9,7 @@ mod defeature;
 pub(crate) mod define;
 pub mod diagnostics;
 mod edit;
+mod electrophoresis;
 mod extrude;
 pub(crate) mod file;
 pub(crate) mod forms;
@@ -247,6 +248,11 @@ pub static ALL: &[CommandSpec] = &[
     solve::CAVITY,
     solve::BUCKLE,
     solve::HEAT,
+    solve::ELECTRIC,
+    solve::ELECTROPHORESIS,
+    electrophoresis::GEL_MATERIAL,
+    electrophoresis::BUFFERS,
+    electrophoresis::LADDER_STEP,
     solve::EXPLICIT,
     solve::HISTORY,
     solve::SETTINGS,

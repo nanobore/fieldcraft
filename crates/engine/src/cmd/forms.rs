@@ -236,6 +236,64 @@ const ELECTROMAGNETIC: Field = group(
 )
 .help("How the material acts on electric and magnetic fields, for cavity steps.");
 
+const ELECTRIC: Field = group(
+    "electric",
+    "Electric conduction",
+    &[
+        per_axis("conductivity", "Conductivity", D::Of(Quantity::ElectricConductivity), Some(0.0), AXES_123)
+            .help("Electrical conductivity σ, one value or one per material axis. 1x TAE ≈ 0.12 S/m, copper ≈ 5.8e7 S/m.")
+            .req(),
+        positive("permittivity", "Relative permittivity", D::None).help("Relative permittivity εᵣ; aqueous buffers ≈ 78.4 at 25 °C.").hint("78.4"),
+        num("electroosmotic_mobility", "Electroosmotic mobility", D::Of(Quantity::ElectrophoreticMobility))
+            .help("Electroosmotic drift mobility μ_eof; low-EEO agarose ≈ 1e-9 m²/(V·s).")
+            .def("0"),
+    ],
+)
+.help("Electrical conductivity and electroosmotic mobility, for electric conduction and electrophoresis steps.");
+
+const GEL_KIND: Field = variants(
+    "gel",
+    "Gel matrix",
+    &[
+        variant("free_solution", "Free solution", &[]),
+        variant(
+            "agarose",
+            "Agarose",
+            &[positive("concentration_percent", "Concentration (% w/v)", D::None)
+                .help("Agarose gel concentration in % w/v (0 < C ≤ 10; typically 0.5–3 %).")
+                .req()
+                .def("1.0")],
+        ),
+        variant(
+            "page",
+            "Native PAGE",
+            &[
+                positive("total_percent", "Total monomer %T", D::None)
+                    .help("Total acrylamide + bis-acrylamide %T w/v (0 < %T ≤ 40; typically 5–15 %).")
+                    .req()
+                    .def("8.0"),
+                positive("crosslinker_percent", "Crosslinker %C", D::None)
+                    .help("Bis-acrylamide fraction %C of total monomer (0 to 20 %; typically 3.3 %).")
+                    .def("3.3"),
+            ],
+        ),
+        variant(
+            "sds_page",
+            "SDS-PAGE",
+            &[
+                positive("total_percent", "Total monomer %T", D::None)
+                    .help("Total acrylamide + bis-acrylamide %T w/v (0 < %T ≤ 40; typically 8–15 %).")
+                    .req()
+                    .def("10.0"),
+                positive("crosslinker_percent", "Crosslinker %C", D::None)
+                    .help("Bis-acrylamide fraction %C of total monomer (0 to 20 %; typically 2.6 %).")
+                    .def("2.6"),
+            ],
+        ),
+    ],
+)
+.help("Gel sieving matrix: free solution, agarose, native PAGE or SDS-PAGE.");
+
 /// One domain's coefficients of the Tait equation (melt or solid).
 const TAIT_DOMAIN: &[Field] = &[
     positive("b1", "b1", D::Of(Quantity::SpecificVolume))
@@ -289,6 +347,8 @@ pub const MATERIAL: &[Field] = &[
     EROSION,
     THERMAL,
     ELECTROMAGNETIC,
+    ELECTRIC,
+    GEL_KIND,
     PVT,
     PHASE_CHANGE,
     variants(
@@ -644,6 +704,25 @@ pub const BOUNDARY_CONDITION: &[Field] = &[
             ),
             variant("temperature", "Temperature", &[TARGET, num("value", "Temperature", D::Temperature).help("The prescribed temperature.").req()]),
             variant(
+                "electric_potential",
+                "Electric potential",
+                &[
+                    TARGET,
+                    num("value", "Electric potential", D::Of(Quantity::ElectricPotential))
+                        .help("The prescribed voltage φ at the electrode nodes.")
+                        .req(),
+                ],
+            ),
+            variant(
+                "concentration",
+                "Species concentration",
+                &[
+                    TARGET,
+                    text("species", "Species").help("Name of the species held at this concentration.").req(),
+                    positive("value", "Concentration", D::None).help("Prescribed species concentration.").req(),
+                ],
+            ),
+            variant(
                 "perfect_conductor",
                 "Perfect conductor",
                 &[target("target", "Faces").help("A set of element faces: the tangential electric field vanishes on them (cavity steps).").req()],
@@ -826,6 +905,25 @@ pub const LOAD: &[Field] = &[
                 &[LOAD_SET, num("power", "Power per volume", D::HeatGeneration).help("Heat generated per unit volume.").req()],
             ),
             variant("temperature", "Temperature", &[TARGET, num("value", "Temperature", D::Temperature).help("The prescribed temperature.").req()]),
+            variant(
+                "current_density",
+                "Electric current density",
+                &[
+                    LOAD_SET,
+                    num("density", "Current density", D::Of(Quantity::CurrentDensity))
+                        .help("Normal inward electric current density J_n entering the boundary faces or edges.")
+                        .req(),
+                ],
+            ),
+            variant(
+                "species_flux",
+                "Species flux",
+                &[
+                    LOAD_SET,
+                    text("species", "Species").help("Name of the species entering the boundary.").req(),
+                    num("flux", "Flux", D::None).help("Normal inward species flux entering the boundary faces or edges.").req(),
+                ],
+            ),
         ],
     )
     .help("What kind of load: forces, pressures, gravity, heat and more.")
@@ -1434,6 +1532,22 @@ const PROCEDURE: Field = variants(
                     .def("2"),
             ],
         ),
+        variant("electric_conduction", "Electric conduction", &[]),
+        variant(
+            "electrophoresis",
+            "Electrophoresis",
+            &[
+                rows_up_to("species", "Species", ELECTROPHORESIS_SPECIES, fieldcraft_model::MAX_SPECIES)
+                    .help("Transported chemical/macromolecular species (ions, dyes, DNA, proteins).")
+                    .req(),
+                ELECTROPHORESIS_TRANSIENT,
+                flag("electroosmotic", "Include electroosmotic flow")
+                    .help("Add the material's electroosmotic mobility μ_eof to every species' drift velocity.")
+                    .def("true"),
+                flag("joule_heating", "Compute Joule heating").help("Report volumetric Joule heating Q = J · E and total power.").def("true"),
+                num("temperature", "Temperature", D::Temperature).help("Buffer/gel operating temperature; defaults to 25 °C.").hint("25 °C"),
+            ],
+        ),
         variant(
             "fluid",
             "Fluid (lattice Boltzmann)",
@@ -1488,6 +1602,223 @@ const PROCEDURE: Field = variants(
 )
 .help("What the step solves: linear or nonlinear static, buckling, frequencies, explicit dynamics, heat transfer or flow.");
 
+const ELECTROPHORESIS_INITIAL: Field = variants(
+    "initial",
+    "Initial concentration",
+    &[
+        variant(
+            "uniform",
+            "Uniform",
+            &[positive("value", "Concentration", D::None).help("Uniform initial concentration everywhere in the gel.").req().def("0")],
+        ),
+        variant(
+            "set",
+            "Node set",
+            &[
+                reference("set", "Set", C::Set).help("Set of nodes initialized to Value.").req(),
+                positive("value", "Concentration", D::None).help("Initial concentration on the set's nodes.").req().def("1"),
+                positive("background", "Background", D::None).help("Initial concentration outside the set.").def("0"),
+            ],
+        ),
+        variant(
+            "gaussian",
+            "Gaussian band",
+            &[
+                xyz("center", "Center", D::Length).help("Center [x, y, z] of the Gaussian sample band.").req().def("[0, 0, 0]"),
+                xyz("sigma", "Standard deviation", D::Length)
+                    .help("Band standard deviation [σx, σy, σz]; 0 leaves an axis uniform.")
+                    .req()
+                    .def("[1, 0, 0]"),
+                positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+            ],
+        ),
+        variant(
+            "box",
+            "Rectangular well",
+            &[
+                xyz("min", "Minimum corner", D::Length).help("Lower corner [x, y, z] of the sample well.").req().def("[0, 0, 0]"),
+                xyz("max", "Maximum corner", D::Length).help("Upper corner [x, y, z] of the sample well.").req().def("[1, 1, 1]"),
+                positive("value", "Concentration", D::None).help("Concentration inside the well.").req().def("1"),
+                positive("background", "Background", D::None).help("Concentration outside the well.").def("0"),
+            ],
+        ),
+    ],
+)
+.help("Initial concentration distribution of a species at t = 0.");
+
+const ELECTROPHORESIS_MOBILITY: Field = variants(
+    "mobility",
+    "Mobility law",
+    &[
+        variant(
+            "constant",
+            "Constant",
+            &[num("mobility", "Mobility", D::Of(Quantity::ElectrophoreticMobility))
+                .help("Signed constant electrophoretic mobility μ (negative for anions/DNA).")
+                .req()
+                .def("-3.7e-8")],
+        ),
+        variant(
+            "ferguson_ogston",
+            "Ferguson-Ogston",
+            &[
+                num("mu0", "Free-solution mobility μ₀", D::Of(Quantity::ElectrophoreticMobility))
+                    .help("Free-solution mobility μ₀ in zero-concentration buffer.")
+                    .req()
+                    .def("-3.7e-8"),
+                positive("retardation", "Retardation K_R", D::None).help("Ferguson retardation coefficient K_R (per % gel).").req().def("0.1"),
+                positive("gel_percent", "Gel concentration (%)", D::None).help("Gel concentration in % w/v or %T.").req().def("1.0"),
+            ],
+        ),
+        variant(
+            "dna_agarose",
+            "dsDNA in agarose",
+            &[
+                positive("base_pairs", "Length (bp)", D::None).help("Double-stranded DNA fragment length in base pairs.").req().def("500"),
+                positive("gel_percent", "Agarose (% w/v)", D::None).help("Agarose gel concentration in % w/v.").req().def("1.0"),
+                num("mu0", "Free-solution mobility μ₀", D::Of(Quantity::ElectrophoreticMobility))
+                    .help("Free-solution dsDNA mobility μ₀; default -3.7e-8 m²/(V·s).")
+                    .def("-3.7e-8"),
+            ],
+        ),
+        variant(
+            "dna_page",
+            "dsDNA in native PAGE",
+            &[
+                positive("base_pairs", "Length (bp)", D::None).help("Double-stranded DNA fragment length in base pairs.").req().def("200"),
+                positive("total_percent", "PAGE %T", D::None).help("Polyacrylamide %T w/v.").req().def("8.0"),
+                num("mu0", "Free-solution mobility μ₀", D::Of(Quantity::ElectrophoreticMobility))
+                    .help("Free-solution dsDNA mobility μ₀; default -3.7e-8 m²/(V·s).")
+                    .def("-3.7e-8"),
+            ],
+        ),
+        variant(
+            "sds_page_protein",
+            "SDS-PAGE protein",
+            &[
+                positive("kda", "Mass (kDa)", D::None).help("Polypeptide molecular mass in kDa.").req().def("50"),
+                positive("total_percent", "SDS-PAGE %T", D::None).help("Polyacrylamide %T w/v.").req().def("10.0"),
+                num("mu0", "Free-solution mobility μ₀", D::Of(Quantity::ElectrophoreticMobility))
+                    .help("Free-solution SDS-polypeptide mobility μ₀; default -2.5e-8 m²/(V·s).")
+                    .def("-2.5e-8"),
+            ],
+        ),
+    ],
+)
+.help("Electrophoretic mobility law μ(|E|) for the species.");
+
+const ELECTROPHORESIS_SPECIES: &[Field] = &[
+    text("name", "Name").help("Unique species name within the step.").req(),
+    num("valence", "Valence z", D::None).help("Effective ionic valence (negative for anions/DNA, positive for cations).").def("-1"),
+    positive("diffusivity", "Diffusivity D", D::Of(Quantity::Diffusivity)).help("Molecular diffusivity D in the medium.").req().def("1e-11"),
+    ELECTROPHORESIS_MOBILITY.req().def(r#"{"type": "constant", "mobility": -3.7e-8}"#),
+    ELECTROPHORESIS_INITIAL.req().def(r#"{"type": "gaussian", "center": [0, 0, 0], "sigma": [1, 0, 0], "amplitude": 1}"#),
+];
+
+const ELECTROPHORESIS_TRANSIENT: Field = group(
+    "transient",
+    "Transient",
+    &[
+        positive("end_time", "End time", D::Time).help("Total electrophoresis run duration.").req().def("1800"),
+        positive("increment", "Increment", D::Time).help("Time step Δt for transport integration.").req().def("15"),
+        range("theta", "θ", D::None, 0.0, 1.0).help("Time integration parameter: 0.5 Crank-Nicolson (default), 1 backward Euler.").def("0.5"),
+        int("frames", "Frames", 1, 2000).help("Number of concentration frames to retain.").def("20"),
+    ],
+)
+.help("Transient time stepping for band migration; steady state when omitted.");
+
+const BUFFER_CHOICES: &[(&str, &str)] = &[
+    ("1x-TAE", "1x TAE (Tris-Acetate-EDTA)"),
+    ("1x-TBE", "1x TBE (Tris-Borate-EDTA)"),
+    ("0.5x-TBE", "0.5x TBE"),
+    ("1x-TG", "1x TG (Tris-Glycine, native PAGE)"),
+    ("1x-TGS", "1x TGS (Tris-Glycine-SDS, SDS-PAGE)"),
+    ("1x-SB", "1x SB (Sodium Borate)"),
+    ("1x-PBS", "1x PBS"),
+];
+
+pub const GEL_MATERIAL: &[Field] = &[
+    NAME,
+    choice("buffer", "Running buffer", BUFFER_CHOICES)
+        .help("Standard electrophoresis running buffer preset (TAE, TBE, TG, TGS/SDS-PAGE, SB, PBS).")
+        .req()
+        .def("\"1x-TAE\""),
+    GEL_KIND.def(r#"{"type": "agarose", "concentration_percent": 1.0}"#),
+    num("electroosmotic_mobility", "Electroosmotic mobility", D::Of(Quantity::ElectrophoreticMobility))
+        .help("Optional override for electroosmotic drift mobility μ_eof."),
+    positive("conductivity", "Conductivity", D::Of(Quantity::ElectricConductivity)).help("Optional override for electrical conductivity σ."),
+];
+
+pub const BUFFERS: &[Field] = &[];
+
+pub const LADDER_STEP: &[Field] = &[
+    NAME,
+    choice(
+        "ladder",
+        "Ladder preset",
+        &[("dna-100bp", "DNA 100 bp ladder"), ("dna-1kb", "DNA 1 kb ladder"), ("protein-sds-page", "SDS-PAGE protein ladder")],
+    )
+    .help("Standard DNA or protein molecular-weight ladder.")
+    .req()
+    .def("\"dna-100bp\""),
+    GEL_KIND.req().def(r#"{"type": "agarose", "concentration_percent": 1.0}"#),
+    variants(
+        "well",
+        "Sample well",
+        &[
+            variant(
+                "gaussian",
+                "Gaussian band",
+                &[
+                    xyz("center", "Center", D::Length).help("Center [x, y, z] of the sample band.").req().def("[0, 0, 0]"),
+                    xyz("sigma", "Standard deviation", D::Length)
+                        .help("Band standard deviation [σx, σy, σz]; 0 leaves an axis uniform.")
+                        .req()
+                        .def("[1, 0, 0]"),
+                    positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                    positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+                ],
+            ),
+            variant(
+                "box",
+                "Rectangular well",
+                &[
+                    xyz("min", "Minimum corner", D::Length).help("Lower corner [x, y, z] of the sample well.").req().def("[0, 0, 0]"),
+                    xyz("max", "Maximum corner", D::Length).help("Upper corner [x, y, z] of the sample well.").req().def("[1, 1, 1]"),
+                    positive("value", "Concentration", D::None).help("Concentration inside the well.").req().def("1"),
+                    positive("background", "Background", D::None).help("Concentration outside the well.").def("0"),
+                ],
+            ),
+            variant(
+                "set",
+                "Node set",
+                &[
+                    reference("set", "Set", C::Set).help("Set of nodes initialized to Value.").req(),
+                    positive("value", "Concentration", D::None).help("Initial concentration on the set's nodes.").req().def("1"),
+                    positive("background", "Background", D::None).help("Initial concentration outside the set.").def("0"),
+                ],
+            ),
+            variant(
+                "uniform",
+                "Uniform",
+                &[positive("value", "Concentration", D::None).help("Uniform initial concentration everywhere.").req().def("0")],
+            ),
+        ],
+    )
+    .help("Initial concentration distribution of the loaded sample well.")
+    .req()
+    .def(r#"{"type": "gaussian", "center": [0, 0, 0], "sigma": [1, 0, 0], "amplitude": 1}"#),
+    ELECTROPHORESIS_TRANSIENT,
+    STEP_BCS,
+    STEP_LOADS,
+    flag("electroosmotic", "Include electroosmotic flow")
+        .help("Add the material's electroosmotic mobility μ_eof to every species' drift velocity.")
+        .def("true"),
+    flag("joule_heating", "Compute Joule heating").help("Report volumetric Joule heating Q = J · E and total power.").def("true"),
+    num("temperature", "Temperature", D::Temperature).help("Buffer/gel operating temperature; defaults to 25 °C.").hint("25 °C"),
+];
+
 const OUTPUT: Field = multi(
     "output",
     "Output",
@@ -1498,6 +1829,10 @@ const OUTPUT: Field = multi(
         ("\"strain\"", "Strain"),
         ("\"temperature\"", "Temperature"),
         ("\"heat_flux\"", "Heat flux"),
+        ("\"electric_potential\"", "Electric potential"),
+        ("\"electric_field\"", "Electric field"),
+        ("\"current_density\"", "Current density"),
+        ("\"concentration\"", "Species concentration"),
     ],
 )
 .help("Which results to keep; by procedure when none is ticked.")
@@ -1620,6 +1955,15 @@ const UNIT_OVERRIDES: &[Field] = &[
         .hint("m²·K/W in SI"),
     text("heat_flux", "Heat flux").help("Shows and takes heat flux values in this unit.").hint("W/m² in SI"),
     text("heat_generation", "Heat generation").help("Shows and takes heat generation values in this unit.").hint("W/m³ in SI"),
+    text("electric_current", "Electric current").help("Shows and takes electric current values in this unit.").hint("A in SI"),
+    text("electric_potential", "Electric potential").help("Shows and takes electric potential values in this unit.").hint("V in SI"),
+    text("electric_field", "Electric field").help("Shows and takes electric field values in this unit.").hint("V/m in SI"),
+    text("electric_conductivity", "Electric conductivity").help("Shows and takes electrical conductivity values in this unit.").hint("S/m in SI"),
+    text("current_density", "Current density").help("Shows and takes current density values in this unit.").hint("A/m² in SI"),
+    text("diffusivity", "Diffusivity").help("Shows and takes diffusivity values in this unit.").hint("m²/s in SI"),
+    text("electrophoretic_mobility", "Electrophoretic mobility")
+        .help("Shows and takes electrophoretic mobility values in this unit.")
+        .hint("m²/(V·s) in SI"),
 ];
 
 pub const UNITS: &[Field] = &[
@@ -3278,6 +3622,10 @@ const CONTOUR_FIELDS: &[(&str, &str)] = &[
     ("electric_field_x", "Electric field X"),
     ("electric_field_y", "Electric field Y"),
     ("electric_field_z", "Electric field Z"),
+    ("electric_potential", "Electric potential"),
+    ("current_density", "Current density"),
+    ("joule_heating", "Joule heating"),
+    ("concentration", "Species concentration"),
     ("none", "None"),
 ];
 /// The nodal fields, without "none": what a path plot or an XY series reads.

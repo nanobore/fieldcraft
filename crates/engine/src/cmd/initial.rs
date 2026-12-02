@@ -221,6 +221,8 @@ fn values(r: &Implicit, stress: bool, frame: Option<usize>) -> Result<InitialFie
         (_, Implicit::Heat(_)) => Err(wrong("a heat transfer step")),
         (_, Implicit::Frequency(_) | Implicit::Buckling(_)) => Err(wrong("a frequency or buckling step")),
         (_, Implicit::Cavity(_)) => Err(wrong("a cavity step")),
+        (_, Implicit::Electric(_)) => Err(wrong("an electric conduction step")),
+        (_, Implicit::Electrophoresis(_)) => Err(wrong("an electrophoresis step")),
     }
 }
 

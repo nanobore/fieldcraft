@@ -12,7 +12,7 @@ use fieldcraft_explicit::{ExplicitResult, Frame};
 use fieldcraft_model::Model;
 use fieldcraft_model::units::DisplaySystem;
 pub use fieldcraft_model::units::Quantity;
-use fieldcraft_solver::{BucklingResult, CavityResult, FrequencyResult, HeatResult, Mode, StaticResult};
+use fieldcraft_solver::{BucklingResult, CavityResult, ElectricResult, ElectrophoresisResult, FrequencyResult, HeatResult, Mode, StaticResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -53,6 +53,10 @@ pub enum Kind<'a> {
     Heat(&'a HeatResult),
     /// An electromagnetic cavity's modes: their electric fields at the nodes.
     Cavity(&'a CavityResult),
+    /// Ohmic electric conduction: potential, electric field, current density and Joule heating.
+    Electric(&'a ElectricResult),
+    /// Electrophoresis: electric conduction and multi-species concentration frames.
+    Electrophoresis(&'a ElectrophoresisResult),
 }
 
 /// What a frequency result and a buckling result share: the modes' shapes at the nodes.
@@ -72,7 +76,7 @@ impl<'a> Kind<'a> {
             Kind::Frequency(f) => Some(f.modes.len()),
             Kind::Buckling(b) => Some(b.modes.len()),
             Kind::Cavity(c) => Some(c.modes.len()),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => None,
         }
     }
 
@@ -81,7 +85,9 @@ impl<'a> Kind<'a> {
         match *self {
             Kind::Frequency(f) => Some(Modal { nodes: &f.nodes, modes: &f.modes, buckling: false }),
             Kind::Buckling(b) => Some(Modal { nodes: &b.nodes, modes: &b.modes, buckling: true }),
-            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => None,
+            Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => {
+                None
+            }
         }
     }
 }
@@ -94,6 +100,8 @@ impl StepResult {
             StepResult::Implicit(fieldcraft_solver::StepResult::Buckling(r)) => Kind::Buckling(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Heat(r)) => Kind::Heat(r),
             StepResult::Implicit(fieldcraft_solver::StepResult::Cavity(r)) => Kind::Cavity(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Electric(r)) => Kind::Electric(r),
+            StepResult::Implicit(fieldcraft_solver::StepResult::Electrophoresis(r)) => Kind::Electrophoresis(r),
             StepResult::Explicit(r) => Kind::Explicit(r),
             StepResult::Fluid(r) => Kind::Fluid(r),
         }
@@ -168,10 +176,18 @@ pub enum Field {
     Electric(ElectricField),
     /// The magnitude of the frictional slip over the last increment (secondary surfaces' nodes).
     ContactSlip,
+    /// Nodal electric potential φ (V) in electric conduction and electrophoresis steps.
+    ElectricPotential,
+    /// Nodal current density magnitude |J| (A/m²).
+    CurrentDensity,
+    /// Nodal volumetric Joule heating Q = J · E (W/m³).
+    JouleHeating,
+    /// Summed nodal species concentration across all species (electrophoresis steps).
+    Concentration,
 }
 
 impl Field {
-    pub const ALL: [Field; 28] = [
+    pub const ALL: [Field; 32] = [
         Field::Displacement,
         Field::DisplacementX,
         Field::DisplacementY,
@@ -200,6 +216,10 @@ impl Field {
         Field::Electric(ElectricField::X),
         Field::Electric(ElectricField::Y),
         Field::Electric(ElectricField::Z),
+        Field::ElectricPotential,
+        Field::CurrentDensity,
+        Field::JouleHeating,
+        Field::Concentration,
     ];
 
     /// The id commands take (`von_mises`…).
@@ -230,6 +250,10 @@ impl Field {
             Field::ContactShear => "contact_shear",
             Field::ContactSlip => "contact_slip",
             Field::Electric(e) => e.id(),
+            Field::ElectricPotential => "electric_potential",
+            Field::CurrentDensity => "current_density",
+            Field::JouleHeating => "joule_heating",
+            Field::Concentration => "concentration",
         }
     }
 
@@ -260,6 +284,10 @@ impl Field {
             Field::ContactShear => "Contact shear traction",
             Field::ContactSlip => "Contact slip",
             Field::Electric(e) => e.label(),
+            Field::ElectricPotential => "Electric potential",
+            Field::CurrentDensity => "Current density magnitude",
+            Field::JouleHeating => "Joule heating",
+            Field::Concentration => "Concentration",
         }
     }
 
@@ -273,6 +301,10 @@ impl Field {
             Field::Pressure => Quantity::Pressure,
             Field::Temperature => Quantity::Temperature,
             Field::HeatFlux | Field::WallHeatFlux => Quantity::HeatFlux,
+            Field::ElectricPotential => Quantity::ElectricPotential,
+            Field::CurrentDensity => Quantity::CurrentDensity,
+            Field::JouleHeating => Quantity::HeatGeneration,
+            Field::Concentration => Quantity::Dimensionless,
             // A status code; a cavity mode's field, normalised.
             Field::ContactStatus | Field::Electric(_) => return None,
             Field::ContactPressure
@@ -356,8 +388,17 @@ impl Field {
                 | Field::Temperature
                 | Field::HeatFlux
                 | Field::WallHeatFlux
+                | Field::ElectricPotential
+                | Field::CurrentDensity
+                | Field::JouleHeating
+                | Field::Concentration
         ) && !self.is_contact()
             && !self.is_electromagnetic()
+    }
+
+    /// Whether it is an electric conduction or species transport quantity.
+    pub fn is_electric(self) -> bool {
+        matches!(self, Field::ElectricPotential | Field::CurrentDensity | Field::JouleHeating | Field::Concentration)
     }
 
     /// Whether it is an electromagnetic quantity.
@@ -398,6 +439,31 @@ impl Field {
             }
             Kind::Heat(_) => return Field::ALL.into_iter().filter(|f| f.is_thermal()).collect::<Vec<_>>().into_iter(),
             Kind::Cavity(_) => return Field::ALL.into_iter().filter(|f| f.is_electromagnetic()).collect::<Vec<_>>().into_iter(),
+            Kind::Electric(_) => {
+                return vec![
+                    Field::ElectricPotential,
+                    Field::Electric(ElectricField::Magnitude),
+                    Field::Electric(ElectricField::X),
+                    Field::Electric(ElectricField::Y),
+                    Field::Electric(ElectricField::Z),
+                    Field::CurrentDensity,
+                    Field::JouleHeating,
+                ]
+                .into_iter();
+            }
+            Kind::Electrophoresis(_) => {
+                return vec![
+                    Field::Concentration,
+                    Field::ElectricPotential,
+                    Field::Electric(ElectricField::Magnitude),
+                    Field::Electric(ElectricField::X),
+                    Field::Electric(ElectricField::Y),
+                    Field::Electric(ElectricField::Z),
+                    Field::CurrentDensity,
+                    Field::JouleHeating,
+                ]
+                .into_iter();
+            }
         };
         Field::ALL
             .into_iter()
@@ -408,7 +474,7 @@ impl Field {
                 Field::Temperature => temperature,
                 Field::HeatFlux => flux,
                 f if f.is_contact() => contact,
-                f if f.is_electromagnetic() => false,
+                f if f.is_electromagnetic() || f.is_electric() => false,
                 f => stress || !f.is_stress(),
             })
             .collect::<Vec<_>>()
@@ -456,7 +522,7 @@ pub fn deformation_unit(r: &StepResult, display: &DisplaySystem) -> f64 {
     match r.kind() {
         Kind::Frequency(_) => mode_scale(r, display).1,
         Kind::Buckling(_) => display.unit_ref(Quantity::Length).factor(),
-        Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => 1.0,
+        Kind::Static(_) | Kind::Explicit(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => 1.0,
     }
 }
 
@@ -527,6 +593,8 @@ impl ResultsView {
     pub fn for_result(r: &StepResult, model: &fieldcraft_model::Model) -> ResultsView {
         let heat = matches!(r.kind(), Kind::Heat(_));
         let cavity = matches!(r.kind(), Kind::Cavity(_));
+        let electric = matches!(r.kind(), Kind::Electric(_));
+        let electrophoresis = matches!(r.kind(), Kind::Electrophoresis(_));
         let flow = match r.kind() {
             Kind::Fluid(f) => Some(crate::flow::FlowView::for_result(f, crate::flow::symmetry_faces(model, f))),
             _ => None,
@@ -535,6 +603,10 @@ impl ResultsView {
             Field::Temperature
         } else if cavity {
             Field::Electric(ElectricField::Magnitude)
+        } else if electric {
+            Field::ElectricPotential
+        } else if electrophoresis {
+            Field::Concentration
         } else if flow.is_some() {
             Field::Velocity
         } else if Field::available(r).any(|f| f == Field::VonMises) {
@@ -580,7 +652,9 @@ pub fn true_scale(r: &StepResult) -> bool {
     match r.kind() {
         Kind::Explicit(_) => true,
         Kind::Static(s) => s.nonlinear.is_some(),
-        Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => false,
+        Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) | Kind::Electric(_) | Kind::Electrophoresis(_) => {
+            false
+        }
     }
 }
 
@@ -623,6 +697,8 @@ pub fn displacements(r: &StepResult, pick: Pick) -> Result<&[[f64; 3]]> {
         Kind::Fluid(f) => Err(EngineError::Params(format!("step `{}` is a fluid step: its fields are per cell (solve.probe)", f.step))),
         Kind::Heat(h) => Err(EngineError::Params(format!("step `{}` is heat transfer and has no displacements", h.step))),
         Kind::Cavity(c) => Err(EngineError::Params(format!("step `{}` is a cavity and has no displacements", c.step))),
+        Kind::Electric(e) => Err(EngineError::Params(format!("step `{}` is electric conduction and has no displacements", e.step))),
+        Kind::Electrophoresis(e) => Err(EngineError::Params(format!("step `{}` is electrophoresis and has no displacements", e.step))),
     }
 }
 
@@ -659,7 +735,13 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
     let stresses = || -> Result<std::borrow::Cow<'_, [[f64; 6]]>> {
         match r.kind() {
             Kind::Static(s) => Ok(std::borrow::Cow::Borrowed(frame_fields.map_or(s.stress.as_slice(), |f| f.stress.as_slice()))),
-            Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Electric(_)
+            | Kind::Electrophoresis(_) => Err(unavailable()),
             Kind::Explicit(e) => {
                 let f = frame(e, pick)?;
                 if f.stress.is_empty() {
@@ -681,7 +763,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
                 let f = frame(e, pick)?;
                 if f.velocity.is_empty() { Err(unavailable()) } else { Ok(f.velocity.iter().map(|v| magnitude(*v)).collect()) }
             }
-            Kind::Static(_) | Kind::Frequency(_) | Kind::Buckling(_) | Kind::Fluid(_) | Kind::Heat(_) | Kind::Cavity(_) => Err(unavailable()),
+            Kind::Static(_)
+            | Kind::Frequency(_)
+            | Kind::Buckling(_)
+            | Kind::Fluid(_)
+            | Kind::Heat(_)
+            | Kind::Cavity(_)
+            | Kind::Electric(_)
+            | Kind::Electrophoresis(_) => Err(unavailable()),
         },
         // Per cell (crate::flow::cell_values), not per node.
         Field::Pressure | Field::WallHeatFlux => Err(unavailable()),
@@ -700,6 +789,42 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         },
         Field::Electric(e) => match r.kind() {
             Kind::Cavity(c) => e.values(c, pick),
+            Kind::Electric(el) => Ok(electric_field_component(&el.electric_field, e)),
+            Kind::Electrophoresis(ep) => Ok(electric_field_component(&ep.electric.electric_field, e)),
+            _ => Err(unavailable()),
+        },
+        Field::ElectricPotential => match r.kind() {
+            Kind::Electric(el) => Ok(el.potential.clone()),
+            Kind::Electrophoresis(ep) => Ok(ep.electric.potential.clone()),
+            _ => Err(unavailable()),
+        },
+        Field::CurrentDensity => match r.kind() {
+            Kind::Electric(el) => Ok(el.current_density.iter().map(|v| magnitude(*v)).collect()),
+            Kind::Electrophoresis(ep) => Ok(ep.electric.current_density.iter().map(|v| magnitude(*v)).collect()),
+            _ => Err(unavailable()),
+        },
+        Field::JouleHeating => match r.kind() {
+            Kind::Electric(el) => Ok(el.joule_heating.clone()),
+            Kind::Electrophoresis(ep) => Ok(ep.electric.joule_heating.clone()),
+            _ => Err(unavailable()),
+        },
+        Field::Concentration => match r.kind() {
+            Kind::Electrophoresis(ep) => {
+                let last = ep.times.len().saturating_sub(1);
+                let k = pick.frame.unwrap_or(last);
+                if k >= ep.times.len() {
+                    return Err(EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)));
+                }
+                let mut sum = vec![0.0; ep.nodes.len()];
+                for sp in &ep.species {
+                    if let Some(frame) = sp.frames.get(k) {
+                        for (dst, &v) in sum.iter_mut().zip(frame) {
+                            *dst += v;
+                        }
+                    }
+                }
+                Ok(sum)
+            }
             _ => Err(unavailable()),
         },
         Field::VonMises => each(&fieldcraft_fem::von_mises),
@@ -712,6 +837,15 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         Field::StressXy => each(&|t| t[3]),
         Field::StressXz => each(&|t| t[4]),
         Field::StressYz => each(&|t| t[5]),
+    }
+}
+
+fn electric_field_component(field: &[[f64; 3]], which: ElectricField) -> Vec<f64> {
+    match which {
+        ElectricField::Magnitude => field.iter().map(|v| magnitude(*v)).collect(),
+        ElectricField::X => field.iter().map(|v| v[0]).collect(),
+        ElectricField::Y => field.iter().map(|v| v[1]).collect(),
+        ElectricField::Z => field.iter().map(|v| v[2]).collect(),
     }
 }
 
@@ -902,6 +1036,14 @@ impl Session {
                 out["heat_flows"] = heat_flows(h, display);
                 out["frames"] = h.times.iter().map(|t| time(*t)).collect();
                 if let Ok((t, _)) = heat_frame(h, v.pick()) {
+                    out["time"] = json!(time(t));
+                }
+            }
+            Kind::Electric(_) => {}
+            Kind::Electrophoresis(ep) => {
+                out["frames"] = ep.times.iter().map(|t| time(*t)).collect();
+                let k = v.frame.unwrap_or(ep.times.len().saturating_sub(1));
+                if let Some(&t) = ep.times.get(k) {
                     out["time"] = json!(time(t));
                 }
             }
@@ -1168,8 +1310,8 @@ mod tests {
         assert_eq!(Field::available(modes).count(), 4);
         assert_eq!(
             Field::available(bend).count(),
-            Field::ALL.len() - 14,
-            "all but velocity, pressure, the thermal, the contact and the electric fields"
+            Field::ALL.len() - 18,
+            "all but velocity, pressure, the thermal, the contact, the electric and the electrophoresis fields"
         );
         assert!(field_values(&s.model, modes, Field::VonMises, Pick { mode: 1, frame: None }).is_err());
         assert!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 9, frame: None }).is_err());

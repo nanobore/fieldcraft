@@ -775,6 +775,14 @@ pub static CATALOGUE: &[Capability] = &[
     ),
     ready("solve.frequency", "Frequency", Solve, "Implicit", "Natural frequencies and mode shapes of a frequency step"),
     ready("solve.cavity", "Cavity", Solve, "Implicit", "Resonant modes of an electromagnetic cavity step on Nédélec edge elements"),
+    ready_more(
+        "solve.electrophoresis",
+        "Electrophoresis",
+        Solve,
+        "Implicit",
+        "Ohmic electric potential/current and 2D/3D steady or transient ion and DNA gel electrophoresis (agarose, PAGE, SDS-PAGE)",
+        &["solve.electric", "model.material.gel", "model.electrophoresis.ladder", "model.electrophoresis.buffers"],
+    ),
     ready(
         "solve.explicit",
         "Explicit",

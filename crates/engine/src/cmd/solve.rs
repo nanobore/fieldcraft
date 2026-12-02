@@ -11,8 +11,8 @@ use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{BoxFace, DisplaySystem};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
-    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_frequency,
-    solve_heat, solve_nonlinear, solve_static,
+    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_electric,
+    solve_electrophoresis, solve_frequency, solve_heat, solve_nonlinear, solve_static,
 };
 use serde_json::{Value, json};
 
@@ -58,6 +58,26 @@ pub const HEAT: CommandSpec = CommandSpec {
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
     run: run_heat,
+};
+
+pub const ELECTRIC: CommandSpec = CommandSpec {
+    id: "solve.electric",
+    label: "Solve Electric Conduction Step",
+    params: r#"{"step": "Ohm", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — steady ohmic electric conduction in 2D or 3D: electric potential, electric field, current density, electrode currents and volumetric Joule heating"#,
+    form: Some(super::forms::SOLVE_STATIC),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_electric,
+};
+
+pub const ELECTROPHORESIS: CommandSpec = CommandSpec {
+    id: "solve.electrophoresis",
+    label: "Solve Electrophoresis Step",
+    params: r#"{"step": "Separate", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — coupled ohmic electric conduction and 2D/3D steady or transient multi-species SUPG drift–diffusion (DNA, proteins, electrolyte ions) with band centroids, spreads, peak positions, mass conservation and Joule power"#,
+    form: Some(super::forms::SOLVE_STATIC),
+    kind: CommandKind::Model,
+    requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
+    run: run_electrophoresis,
 };
 
 pub const FREQUENCY: CommandSpec = CommandSpec {
@@ -278,6 +298,8 @@ fn run_all(s: &mut Session, _: &Value) -> Result<Value> {
                 Procedure::NonlinearStatic(_) => (run_nonlinear, "solve.nonlinear"),
                 Procedure::Cavity { .. } => (run_cavity, "solve.cavity"),
                 Procedure::Driven { .. } => (run_driven, "solve.driven"),
+                Procedure::ElectricConduction {} => (run_electric, "solve.electric"),
+                Procedure::Electrophoresis(_) => (run_electrophoresis, "solve.electrophoresis"),
             };
             (st.name.clone(), st.procedure.name(), solve, id)
         })
@@ -425,6 +447,66 @@ fn run_heat(s: &mut Session, p: &Value) -> Result<Value> {
         "warnings": warnings_with(&r.warnings, &r.table_ranges, s.units(), ""),
     });
     s.store_result(StepResult::Implicit(ImplicitResult::Heat(r)));
+    Ok(summary)
+}
+
+fn run_electric(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    let model = &s.model;
+    let r = with_threads(threads(s, p)?, || solve_electric(model, step.as_deref(), &limits))?;
+    let electrodes: Vec<Value> = r.electrodes.iter().map(|e| json!({"name": e.name, "voltage": e.voltage, "current": e.current})).collect();
+    let summary = json!({
+        "step": r.step,
+        "dofs": r.stats.dofs,
+        "equations": r.stats.equations,
+        "factor_entries": r.stats.factor_entries,
+        "min_potential": smallest(r.nodes.iter().copied().zip(r.potential.iter().copied())),
+        "max_potential": largest(r.nodes.iter().copied().zip(r.potential.iter().copied())),
+        "electrodes": electrodes,
+        "total_power": r.total_power,
+        "warnings": r.warnings,
+    });
+    s.store_result(StepResult::Implicit(ImplicitResult::Electric(r)));
+    Ok(summary)
+}
+
+fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
+    let limits = limits(p)?;
+    let step = opt::<String>(p, "step")?;
+    let model = &s.model;
+    let r = with_threads(threads(s, p)?, || solve_electrophoresis(model, step.as_deref(), &limits))?;
+    let electrodes: Vec<Value> = r.electric.electrodes.iter().map(|e| json!({"name": e.name, "voltage": e.voltage, "current": e.current})).collect();
+    let species: Vec<Value> = r
+        .species
+        .iter()
+        .map(|sp| {
+            json!({
+                "name": sp.name,
+                "initial_centroid": sp.centroid_history.first(),
+                "final_centroid": sp.centroid_history.last(),
+                "final_spread": sp.spread_history.last(),
+                "peak_position": sp.peak_position,
+                "peak_concentration": sp.peak_concentration,
+                "initial_mass": sp.mass_history.first(),
+                "final_mass": sp.mass_history.last(),
+                "gmres_iterations": sp.gmres_iterations,
+            })
+        })
+        .collect();
+    let summary = json!({
+        "step": r.step,
+        "dofs": r.electric.stats.dofs,
+        "frames": r.times.len(),
+        "end_time": r.times.last(),
+        "min_potential": smallest(r.nodes.iter().copied().zip(r.electric.potential.iter().copied())),
+        "max_potential": largest(r.nodes.iter().copied().zip(r.electric.potential.iter().copied())),
+        "electrodes": electrodes,
+        "total_power": r.electric.total_power,
+        "species": species,
+        "warnings": r.warnings,
+    });
+    s.store_result(StepResult::Implicit(ImplicitResult::Electrophoresis(r)));
     Ok(summary)
 }
 
@@ -1660,6 +1742,11 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
         "temperature" => Q::Temperature,
         "density" => Q::Density,
         "heat_flux" => Q::HeatFlux,
+        "potential" | "electric_potential" | "voltage" => Q::ElectricPotential,
+        "electric_field" => Q::ElectricField,
+        "current_density" => Q::CurrentDensity,
+        "current" => Q::ElectricCurrent,
+        "joule_heating" => Q::HeatGeneration,
         "velocity" => Q::Velocity,
         "extent" | "depth" => Q::Length,
         "volume" => Q::Volume,
@@ -1698,7 +1785,11 @@ fn modal_parts(r: &ImplicitResult) -> (&[fieldcraft_solver::Mode], &[(String, u3
     match r {
         ImplicitResult::Frequency(f) => (&f.modes, &f.reference_points),
         ImplicitResult::Buckling(b) => (&b.modes, &b.reference_points),
-        ImplicitResult::Static(_) | ImplicitResult::Heat(_) | ImplicitResult::Cavity(_) => (&[], &[]),
+        ImplicitResult::Static(_)
+        | ImplicitResult::Heat(_)
+        | ImplicitResult::Cavity(_)
+        | ImplicitResult::Electric(_)
+        | ImplicitResult::Electrophoresis(_) => (&[], &[]),
     }
 }
 
@@ -1804,6 +1895,50 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                         value["reaction"] = json!(r.reaction.get(i));
                     }
                     Ok(value)
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            return Ok(json!({"step": step, "time": time, "nodes": out}));
+        }
+        ImplicitResult::Electric(r) => {
+            let out = nodes
+                .iter()
+                .map(|&l| {
+                    let i = r.nodes.binary_search(&l).map_err(|_| EngineError::Params(format!("node {l} has no electric result")))?;
+                    Ok(json!({
+                        "node": l,
+                        "potential": r.potential.get(i),
+                        "electric_field": r.electric_field.get(i),
+                        "current_density": r.current_density.get(i),
+                        "joule_heating": r.joule_heating.get(i),
+                        "current": r.reaction_current.get(i),
+                    }))
+                })
+                .collect::<Result<Vec<Value>>>()?;
+            return Ok(json!({"step": step, "nodes": out}));
+        }
+        ImplicitResult::Electrophoresis(r) => {
+            let frame = opt::<usize>(p, "frame")?.unwrap_or(r.times.len().saturating_sub(1));
+            let time = r.times.get(frame).copied().ok_or_else(|| {
+                EngineError::Params(format!("step `{step}` has frames 0 to {}; there is no frame {frame}", r.times.len().saturating_sub(1)))
+            })?;
+            let out = nodes
+                .iter()
+                .map(|&l| {
+                    let i = r.nodes.binary_search(&l).map_err(|_| EngineError::Params(format!("node {l} has no electrophoresis result")))?;
+                    let mut conc = serde_json::Map::new();
+                    for sp in &r.species {
+                        if let Some(v) = sp.frames.get(frame).and_then(|f| f.get(i)) {
+                            conc.insert(sp.name.clone(), json!(v));
+                        }
+                    }
+                    Ok(json!({
+                        "node": l,
+                        "potential": r.electric.potential.get(i),
+                        "electric_field": r.electric.electric_field.get(i),
+                        "current_density": r.electric.current_density.get(i),
+                        "joule_heating": r.electric.joule_heating.get(i),
+                        "concentrations": conc,
+                    }))
                 })
                 .collect::<Result<Vec<Value>>>()?;
             return Ok(json!({"step": step, "time": time, "nodes": out}));
