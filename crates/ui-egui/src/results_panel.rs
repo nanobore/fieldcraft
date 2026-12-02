@@ -458,8 +458,8 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     }
     if plot.is_fluid() {
         flow_rows(plot, ui, &mut run);
-    } else if !matches!(plot.result.kind(), Kind::Cavity(_)) {
-        // A cavity mode is a field, not a deformation.
+    } else if !matches!(plot.result.kind(), Kind::Cavity(_) | Kind::Electric(_) | Kind::Electrophoresis(_)) {
+        // Cavity, electric conduction and electrophoresis steps are fields, not deformations.
         deformation_rows(plot, ui, &mut run);
     }
     kit::row(ui, "Show", |ui| {
@@ -532,6 +532,55 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     } else if let Kind::Heat(h) = plot.result.kind() {
         kit::divider(ui, "fc_results_heat");
         heat_flows(ui, &fieldcraft_engine::results::heat_flows(h, &plot.units), &plot.units);
+    } else if let Kind::Electrophoresis(ep) = plot.result.kind() {
+        kit::divider(ui, "fc_results_electrophoresis");
+        if let Some((k, at, n)) = plot.frame() {
+            kit::row(ui, "Frame", |ui| {
+                let mut frame = k;
+                if kit::slider(
+                    ui,
+                    &mut frame,
+                    0..=n.saturating_sub(1),
+                    kit::Slider { integer: true, format: |v| format!("{v:.0}"), ..Default::default() },
+                )
+                .changed()
+                {
+                    run.push(("results.frame", json!({"frame": frame})));
+                }
+                let mut animate = plot.view.animate;
+                if kit::checkbox(ui, "Animate", &mut animate).backing_on_hover_text("Play the electrophoresis frames over time").changed() {
+                    run.push(("results.animate", json!({"on": animate})));
+                }
+            });
+            kit::status_line(ui, &format!("t = {}", with_unit(number(at), unit_of(Quantity::Time, &plot.units).as_deref())), kit::StatusTone::Dim);
+        }
+        let p_shown = fieldcraft_engine::results::shown(Quantity::Power, ep.electric.total_power, &plot.units);
+        kit::status_line(
+            ui,
+            &format!("Joule power: {}", with_unit(number(p_shown), unit_of(Quantity::Power, &plot.units).as_deref())),
+            kit::StatusTone::Dim,
+        );
+        let frame_idx = plot.pick.frame.unwrap_or(ep.times.len().saturating_sub(1));
+        let len_unit = unit_of(Quantity::Length, &plot.units);
+        for sp in &ep.species {
+            if let Some(c) = sp.centroid_history.get(frame_idx) {
+                let x = fieldcraft_engine::results::shown(Quantity::Length, c[0], &plot.units);
+                kit::status_line(ui, &format!("{}: x = {}", sp.name, with_unit(number(x), len_unit.as_deref())), kit::StatusTone::Dim);
+            }
+        }
+    } else if let Kind::Electric(e) = plot.result.kind() {
+        kit::divider(ui, "fc_results_electric");
+        let p_shown = fieldcraft_engine::results::shown(Quantity::Power, e.total_power, &plot.units);
+        kit::status_line(
+            ui,
+            &format!("Joule power: {}", with_unit(number(p_shown), unit_of(Quantity::Power, &plot.units).as_deref())),
+            kit::StatusTone::Dim,
+        );
+        let cur_unit = unit_of(Quantity::ElectricCurrent, &plot.units);
+        for el in &e.electrodes {
+            let i_shown = fieldcraft_engine::results::shown(Quantity::ElectricCurrent, el.current, &plot.units);
+            kit::status_line(ui, &format!("{}: {}", el.name, with_unit(number(i_shown), cur_unit.as_deref())), kit::StatusTone::Dim);
+        }
     }
     if matches!(plot.result.kind(), Kind::Static(_)) {
         kit::divider(ui, "fc_results_reactions");

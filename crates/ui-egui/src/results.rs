@@ -224,6 +224,7 @@ pub fn pick(view: &ResultsView, result: &StepResult, frame: Option<u64>) -> Pick
     let frames = match result.kind() {
         Kind::Explicit(e) => e.frames.len(),
         Kind::Fluid(f) => f.frames.len(),
+        Kind::Electrophoresis(ep) => ep.times.len(),
         Kind::Static(r) => r.nonlinear.as_ref().map_or(0, |h| h.frames.len()),
         _ => 0,
     };

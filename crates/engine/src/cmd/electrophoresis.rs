@@ -238,6 +238,17 @@ mod tests {
         let v_anode = probe["nodes"][0]["potential"].as_f64().unwrap();
         assert!((v_anode - 25.0).abs() < 1e-6);
         assert!(probe["nodes"][0]["concentrations"]["dna_100bp"].is_number());
+
+        // Frame scrubbing (by index and by time) and animation playback work on transient electrophoresis.
+        s.execute("results.contour", &json!({"step": "Run100bp", "field": "concentration"})).unwrap();
+        let f0 = s.execute("results.frame", &json!({"step": "Run100bp", "frame": 0})).unwrap();
+        assert_eq!(f0["view"]["frame"], 0);
+        assert_eq!(f0["time"], 0.0);
+        let fmid = s.execute("results.frame", &json!({"step": "Run100bp", "time": 300.0})).unwrap();
+        assert!(fmid["view"]["frame"].as_u64().unwrap() > 0);
+        let anim = s.execute("results.animate", &json!({"on": true})).unwrap();
+        assert_eq!(anim["view"]["animate"], true);
+        assert_eq!(anim["view"]["deformed"], false);
     }
 
     #[test]

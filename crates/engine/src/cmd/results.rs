@@ -159,6 +159,7 @@ impl Want {
             (Want::Any, _) | (Want::Frames | Want::Fluid, Kind::Fluid(_)) => true,
             (Want::Modes, Kind::Frequency(_) | Kind::Buckling(_) | Kind::Cavity(_)) => true,
             (Want::Frames, Kind::Explicit(_)) => true,
+            (Want::Frames, Kind::Electrophoresis(ep)) => ep.times.len() > 1,
             (Want::Frames, Kind::Static(r)) => r.nonlinear.is_some(),
             (Want::Modes | Want::Frames | Want::Fluid, _) => false,
         })
@@ -167,7 +168,7 @@ impl Want {
         match self {
             Want::Any => "solved",
             Want::Modes => "frequency, buckling or cavity",
-            Want::Frames => "explicit, fluid or nonlinear static",
+            Want::Frames => "explicit, fluid, nonlinear static or transient electrophoresis",
             Want::Fluid => "fluid",
         }
     }
@@ -364,12 +365,12 @@ fn animate(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(s.results_report());
     }
     let step = step_for(s, &json!({}), Want::Any)?;
-    let fluid = s.latest_result(&step).is_some_and(|(r, _)| matches!(r.kind(), Kind::Fluid(_)));
+    let no_deform = s.latest_result(&step).is_some_and(|(r, _)| matches!(r.kind(), Kind::Fluid(_) | Kind::Electrophoresis(_)));
     let v = view_of(s, &step)?;
     v.animate = true;
-    // A fluid step has nothing to deform; animating plays its frames (as results.frame does) in
-    // order. A structural step animates its deformation (or an explicit step its frames).
-    v.deformed = !fluid;
+    // Fluid and electrophoresis steps have nothing to deform; animating plays their recorded
+    // frames in order. A structural step animates its deformation (or an explicit step its frames).
+    v.deformed = !no_deform;
     Ok(s.results_report())
 }
 
@@ -379,6 +380,7 @@ fn frame(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Kind::Explicit(e)) => e.frames.iter().map(|f| f.time).collect(),
         Some(Kind::Static(r)) => r.nonlinear.as_ref().map(|h| h.load_factors()).unwrap_or_default(),
         Some(Kind::Fluid(f)) => f.frames.iter().map(|f| f.time).collect(),
+        Some(Kind::Electrophoresis(ep)) => ep.times.clone(),
         _ => Vec::new(),
     };
     let last = times.len().checked_sub(1).ok_or_else(|| EngineError::Params(format!("step `{step}` has no field frames")))?;
