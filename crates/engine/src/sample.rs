@@ -164,7 +164,7 @@ pub const SAMPLES: &[Sample] = &[
         name: "dna-ladder",
         label: "DNA 100 bp Ladder (Agarose)",
         about: "A 60 mm 1% agarose gel channel in 1x TAE buffer at 30 V (5 V/cm): transient 7-band 100–1500 bp DNA ladder separation, ready to solve",
-        design: None,
+        design: Some(AGAROSE_CHANNEL),
         prepare: None,
         script: |_| dna_ladder(),
     },
@@ -693,32 +693,23 @@ fn crank_faces(bodies: &[Shape]) -> [Vec<Value>; 2] {
     [spindle, pedal]
 }
 
-/// A 60 × 8 × 4 mm 1% agarose gel channel in 1× TAE buffer with 0 V cathode and 30 V anode
-/// (5 V/cm): a transient 7-band DNA 100 bp ladder electrophoresis step, ready to solve.
+/// A 60 × 8 × 4 mm rectangular agarose gel channel (`x ∈ [0, 60]`, `y ∈ [0, 8]`, `z ∈ [0, 4]` mm)
+/// as a SolidCraft script. Body `AgaroseChannel`; its end faces are `F1:-x` (`x = 0`, cathode)
+/// and `F1:+x` (`x = 60`, anode).
+pub const AGAROSE_CHANNEL: &str = r#"{"commands": [
+    {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 60, "width": 8, "height": 4, "body_name": "AgaroseChannel"}}
+]}"#;
+
+/// [`AGAROSE_CHANNEL`] (60 × 8 × 4 mm) in 1% agarose with 1× TAE buffer, 0 V cathode (`F1:-x`)
+/// and 30 V anode (`F1:+x`, 5 V/cm): a transient 7-band DNA 100 bp ladder electrophoresis step,
+/// meshed all-hex and ready to solve or remesh with any 3D mesher.
 pub fn dna_ladder() -> Value {
     json!([
-        {
-            "command": "mesh.block",
-            "params": {
-                "body": "AgaroseChannel",
-                "kind": "hex8",
-                "corners": [
-                    [0.0, 0.0, 0.0],
-                    [60.0, 0.0, 0.0],
-                    [60.0, 8.0, 0.0],
-                    [0.0, 8.0, 0.0],
-                    [0.0, 0.0, 4.0],
-                    [60.0, 0.0, 4.0],
-                    [60.0, 8.0, 4.0],
-                    [0.0, 8.0, 4.0]
-                ],
-                "divisions": [60, 2, 1],
-                "faces": {"6": "cathode", "4": "anode"}
-            }
-        },
+        {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
+        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 1.5}},
         {"command": "model.set.create", "params": {"name": "gel", "geometry": [{"body": "AgaroseChannel"}]}},
-        {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "cathode"}]}},
-        {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "anode"}]}},
+        {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "F1:-x"}]}},
+        {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "F1:+x"}]}},
         {"command": "model.material.gel", "params": {"name": "Agarose1pct_TAE", "buffer": "1x-TAE", "gel": {"type": "agarose", "concentration_percent": 1.0}}},
         {"command": "model.section.create", "params": {"name": "GelSection", "set": "gel", "material": "Agarose1pct_TAE", "kind": {"type": "solid"}}},
         {"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}},
@@ -787,6 +778,8 @@ mod tests {
     fn the_dna_ladder_sample_opens_and_separates_bands() {
         let mut s = Session::default();
         s.execute("file.sample", &json!({"name": "dna-ladder"})).unwrap();
+        assert!(s.design.is_some(), "dna-ladder should carry a real SolidCraft B-rep design");
+        assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Hex8));
         let out = s.execute("solve.electrophoresis", &json!({"step": "DNA_100bp_Run"})).unwrap();
         let species = out["species"].as_array().unwrap();
         assert_eq!(species.len(), 7);
@@ -794,6 +787,13 @@ mod tests {
         let x_100 = species[0]["final_centroid"][0].as_f64().unwrap();
         let x_1500 = species[6]["final_centroid"][0].as_f64().unwrap();
         assert!(x_100 > 45.0 && x_1500 > 20.0 && x_100 - x_1500 > 20.0, "x_100={x_100} mm, x_1500={x_1500} mm");
+        // Remeshing with an automatic 3D mesher keeps all geometry-bound sets and BCs intact.
+        s.execute("mesh.tet.generate", &json!({"body": "AgaroseChannel", "size": 2.5})).unwrap();
+        assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Tet4));
+        let remeshed = s.execute("solve.electrophoresis", &json!({"step": "DNA_100bp_Run"})).unwrap();
+        let rx_100 = remeshed["species"][0]["final_centroid"][0].as_f64().unwrap();
+        let rx_1500 = remeshed["species"][6]["final_centroid"][0].as_f64().unwrap();
+        assert!(rx_100 > 45.0 && rx_1500 > 20.0 && rx_100 - rx_1500 > 20.0, "rx_100={rx_100} mm, rx_1500={rx_1500} mm");
     }
 
     #[test]

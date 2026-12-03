@@ -1,0 +1,32 @@
+{
+  "format": "solidcraft/21",
+  "name": "AgaroseChannel",
+  "units": "mm",
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "Channel",
+      "suppressed": false,
+      "body_names": [
+        "AgaroseChannel"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "length": "60",
+      "width": "8",
+      "height": "4",
+      "operation": "new_body"
+    }
+  ],
+  "next_id": 2
+}
