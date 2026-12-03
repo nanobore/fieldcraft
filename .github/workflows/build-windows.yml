@@ -2,6 +2,11 @@ name: Build Windows x64
 
 on:
   workflow_dispatch:
+    inputs:
+      lto:
+        description: 'Enable thin LTO (~75 min build; off gives ~6-8 min cached builds at opt-level=3)'
+        type: boolean
+        default: false
   push:
     branches:
       - 'release/*'
@@ -17,6 +22,8 @@ jobs:
     if: github.repository != 'tangency-labs/fieldcraft'
     runs-on: windows-latest
     timeout-minutes: 150
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto == true && 'thin' || 'off' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -26,7 +33,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: fork-windows-x64
+          key: fork-windows-x64-lto-${{ inputs.lto == true && 'thin' || 'off' }}
 
       - name: Generate THIRD-PARTY-LICENSES.txt
         run: cargo xtask licences
