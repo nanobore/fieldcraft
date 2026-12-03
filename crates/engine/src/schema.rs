@@ -263,6 +263,8 @@ pub enum Collection {
     SolvedStep,
     /// A body of the open design.
     Body,
+    /// A body that has mesh elements (from an open design, `mesh.block`, mirror, or orphan mesh).
+    MeshedBody,
     /// A datum plane, axis or point.
     Datum,
     /// A datum plane.
@@ -313,6 +315,7 @@ impl Collection {
             Collection::Step => "step",
             Collection::SolvedStep => "solved step",
             Collection::Body => "body",
+            Collection::MeshedBody => "meshed body",
             Collection::Datum => "datum",
             Collection::DatumPlane => "datum plane",
             Collection::DatumAxis => "datum axis",
@@ -353,6 +356,16 @@ impl Session {
             Collection::Step => Box::new(m.steps().iter().map(|s| s.name.as_str())),
             Collection::SolvedStep => Box::new(self.solved_steps()),
             Collection::Body => Box::new(self.design.iter().flat_map(|d| d.bodies.iter().map(|b| b.name.as_str()))),
+            Collection::MeshedBody => {
+                let c = m.classification();
+                let mut bodies = std::collections::BTreeSet::new();
+                for t in c.elements().values() {
+                    if let Some(body) = t.region.and_then(|r| c.entity(r)).map(|g| g.body.as_str()) {
+                        bodies.insert(body);
+                    }
+                }
+                return bodies.into_iter().take(MAX_NAMES).map(str::to_string).collect();
+            }
             Collection::Datum => Box::new(m.datums().keys().map(String::as_str)),
             Collection::DatumPlane => Box::new(m.datums().iter().filter(|(_, d)| d.plane().is_some()).map(|(n, _)| n.as_str())),
             Collection::DatumAxis => Box::new(m.datums().iter().filter(|(_, d)| d.axis().is_some()).map(|(n, _)| n.as_str())),
@@ -1646,6 +1659,21 @@ mod tests {
         assert_eq!(s.names(Collection::SavedView), ["Front"]);
         assert_eq!(s.names(Collection::Render), ["Clip"]);
         assert_eq!(Collection::MeshPlan.label(), "mesh plan");
+        assert!(s.names(Collection::MeshedBody).is_empty());
+        s.execute(
+            "mesh.block",
+            &json!({
+                "body": "BlockOnly",
+                "kind": "hex8",
+                "corners": [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+                "divisions": [1, 1, 1]
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.names(Collection::MeshedBody), ["BlockOnly"]);
+        assert!(s.names(Collection::Body).is_empty());
+        s.execute("mesh.clear", &json!({"bodies": ["BlockOnly"]})).unwrap();
+        assert!(s.names(Collection::MeshedBody).is_empty());
     }
 
     #[test]

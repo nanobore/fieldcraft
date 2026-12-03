@@ -305,6 +305,7 @@ impl crate::schema::Collection {
             C::Step => Requirement::Step,
             C::SolvedStep => Requirement::Result,
             C::Body => Requirement::Design,
+            C::MeshedBody => Requirement::Mesh,
             C::Datum => Requirement::Datum,
             C::DatumPlane => Requirement::DatumPlane,
             C::DatumAxis => Requirement::DatumAxis,

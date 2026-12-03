@@ -2390,7 +2390,7 @@ pub const HEX_PROJECT: &[Field] = &[
     TOLERANCE,
 ];
 
-pub const CLEAR_MESH: &[Field] = &[references("bodies", "Bodies", C::Body)
+pub const CLEAR_MESH: &[Field] = &[references("bodies", "Bodies", C::MeshedBody)
     .help("The bodies whose meshes go. When none is ticked: the meshes of bodies the open design no longer has because its partitions changed (model.check lists them).")
     .hint("the bodies partitions removed")];
 
@@ -2404,8 +2404,8 @@ pub const MIRROR: &[Field] = &[
     name_or("plane", "Plane", &MIRROR_DATUM, "Point and normal", MIRROR_POINT_NORMAL)
         .help("The mirror plane: a datum plane, or a point on it and its normal.")
         .req(),
-    references("bodies", "Bodies", C::Body).help("The meshed bodies to mirror; every meshed body when empty.").hint("every meshed body"),
-    reference_text("as", "Images", C::Body)
+    references("bodies", "Bodies", C::MeshedBody).help("The meshed bodies to mirror; every meshed body when empty.").hint("every meshed body"),
+    reference_text("as", "Images", C::MeshedBody)
         .help("The body each mirrored body becomes; when empty, the design's body at the reflected place, else <body>/mirror.")
         .hint("default"),
 ];
