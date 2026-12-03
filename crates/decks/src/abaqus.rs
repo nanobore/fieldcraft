@@ -1415,7 +1415,10 @@ impl Deck {
         match bc {
             BoundaryCondition::Fixed { .. } => self.line(&format!("{target}, ENCASTRE")),
             // Refused up front (check_expressible).
-            BoundaryCondition::Temperature { .. } | BoundaryCondition::ElectricPotential { .. } | BoundaryCondition::Concentration { .. } => {}
+            BoundaryCondition::Temperature { .. }
+            | BoundaryCondition::ElectricPotential { .. }
+            | BoundaryCondition::Concentration { .. }
+            | BoundaryCondition::SpeciesOutflow { .. } => {}
             BoundaryCondition::Symmetry { plane, .. } if plane.axis().is_none() => {
                 return Err(no("an inclined symmetry plane in an axisymmetric model with twist"));
             }
@@ -1465,6 +1468,7 @@ impl Deck {
                 BoundaryCondition::Temperature { .. }
                 | BoundaryCondition::ElectricPotential { .. }
                 | BoundaryCondition::Concentration { .. }
+                | BoundaryCondition::SpeciesOutflow { .. }
                 | BoundaryCondition::PerfectConductor { .. }
                 | BoundaryCondition::Conductor { .. }
                 | BoundaryCondition::WaveguidePort { .. }

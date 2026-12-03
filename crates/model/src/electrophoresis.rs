@@ -42,6 +42,16 @@ pub const ELEMENTARY_CHARGE: f64 = 1.602_176_634e-19;
 pub const BOLTZMANN: f64 = 1.380_649e-23;
 /// Reference laboratory temperature for electrophoresis tables: 25 °C in kelvin.
 pub const REFERENCE_TEMPERATURE: f64 = crate::units::CELSIUS_ZERO + 25.0;
+/// Water auto-ionization constant K_w at 25 °C in SI (mol/m³)²: 10⁻¹⁴ (mol/L)² × (10³ L/m³)² = 10⁻⁸.
+pub const WATER_KW_SI: f64 = 1.0e-8;
+/// Limiting ionic mobility of H⁺ (hydronium) at 25 °C, m²/(V·s) (Hirokawa et al. 1983).
+pub const H_PLUS_MOBILITY: f64 = 3.623e-7;
+/// Limiting ionic mobility of OH⁻ (hydroxide) at 25 °C, m²/(V·s) (Hirokawa et al. 1983).
+pub const OH_MINUS_MOBILITY: f64 = -2.064e-7;
+/// Nernst–Einstein diffusivity of H⁺ at 25 °C, m²/s.
+pub const H_PLUS_DIFFUSIVITY: f64 = 9.311e-9;
+/// Nernst–Einstein diffusivity of OH⁻ at 25 °C, m²/s.
+pub const OH_MINUS_DIFFUSIVITY: f64 = 5.304e-9;
 
 /// Free-solution electrophoretic mobility of double-stranded DNA in 1× TAE / 0.5× TBE at 25 °C
 /// (m²/(V·s); negative because DNA is polyanionic and migrates toward the positive anode).
@@ -562,6 +572,18 @@ pub enum InitialConcentration {
         #[serde(default)]
         background: f64,
     },
+    /// Smooth 1D interface along `axis` (`0` = X, `1` = Y, `2` = Z) at `position` (metres):
+    /// `left` for `x[axis] < position`, `right` for `x[axis] > position`, blended by a hyperbolic
+    /// tangent of half-width `width` (metres; `0` gives a sharp step). Ideal for LE/TE boundaries
+    /// in isotachophoresis.
+    Interface {
+        axis: u8,
+        position: f64,
+        #[serde(default)]
+        width: f64,
+        left: f64,
+        right: f64,
+    },
 }
 
 impl InitialConcentration {
@@ -599,6 +621,15 @@ impl InitialConcentration {
                 nonnegative("box initial concentration", *value)?;
                 nonnegative("background concentration", *background)?;
             }
+            InitialConcentration::Interface { axis, position, width, left, right } => {
+                if *axis > 2 {
+                    return Err(Error::Invalid(format!("interface axis must be 0 (X), 1 (Y), or 2 (Z), got {axis}")));
+                }
+                finite("interface position", *position)?;
+                nonnegative("interface width", *width)?;
+                nonnegative("interface left concentration", *left)?;
+                nonnegative("interface right concentration", *right)?;
+            }
         }
         Ok(())
     }
@@ -629,7 +660,235 @@ impl InitialConcentration {
                 let inside = (0..3).all(|k| xyz[k] >= min[k] && xyz[k] <= max[k]);
                 if inside { value } else { background }
             }
+            InitialConcentration::Interface { axis, position, width, left, right } => {
+                let coord = xyz.get(usize::from(axis)).copied().unwrap_or(0.0);
+                if width > 0.0 {
+                    let s = 0.5 * (1.0 + libm::tanh((coord - position) / width));
+                    left + (right - left) * s
+                } else if coord < position {
+                    left
+                } else {
+                    right
+                }
+            }
         }
+    }
+}
+
+/// Acid–base dissociation model of a species in Tier 2 buffer-equilibrium electrophoresis
+/// (Saville & Palusinski, *AIChE J.* 32(2):207–214, 1986; Bercovici, Lele & Santiago,
+/// *J. Chromatogr. A* 1216:1008–1018, 2009).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AcidBase {
+    /// Fully dissociated strong electrolyte or fixed-charge macromolecule (α = 1).
+    #[default]
+    Strong,
+    /// Monoprotic weak acid HA ⇌ H⁺ + A⁻ with acid dissociation constant `pka`
+    /// (e.g. acetic acid 4.76, MOPS 7.20, HEPES 7.55, boric acid 9.24, glycine 9.78).
+    /// Ionized fraction α(pH) = 1 / (1 + 10^(pKa − pH)).
+    WeakAcid { pka: f64 },
+    /// Monoprotic weak base BH⁺ ⇌ B + H⁺ with conjugate-acid `pka`
+    /// (e.g. Tris 8.06, Bis-Tris 6.46, Histidine 6.04).
+    /// Protonated fraction α(pH) = 1 / (1 + 10^(pH − pKa)).
+    WeakBase { pka: f64 },
+}
+
+impl AcidBase {
+    pub fn validate(self) -> Result<()> {
+        match self {
+            AcidBase::Strong => Ok(()),
+            AcidBase::WeakAcid { pka } | AcidBase::WeakBase { pka } => {
+                finite("pKa", pka)?;
+                if !(-2.0..=16.0).contains(&pka) {
+                    return Err(Error::Invalid(format!("pKa must be between -2 and 16, got {pka}")));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Fraction α ∈ [0, 1] of the species present in its charged state at `ph`.
+    pub fn ionized_fraction(self, ph: f64) -> f64 {
+        match self {
+            AcidBase::Strong => 1.0,
+            AcidBase::WeakAcid { pka } => {
+                let d = pka - ph;
+                if d > 40.0 {
+                    0.0
+                } else if d < -40.0 {
+                    1.0
+                } else {
+                    1.0 / (1.0 + libm::pow(10.0, d))
+                }
+            }
+            AcidBase::WeakBase { pka } => {
+                let d = ph - pka;
+                if d > 40.0 {
+                    0.0
+                } else if d < -40.0 {
+                    1.0
+                } else {
+                    1.0 / (1.0 + libm::pow(10.0, d))
+                }
+            }
+        }
+    }
+
+    /// Derivative dα/dpH of [`AcidBase::ionized_fraction`] with respect to `ph`.
+    pub fn d_fraction_dph(self, ph: f64) -> f64 {
+        let a = self.ionized_fraction(ph);
+        let ln10 = std::f64::consts::LN_10;
+        match self {
+            AcidBase::Strong => 0.0,
+            AcidBase::WeakAcid { .. } => ln10 * a * (1.0 - a),
+            AcidBase::WeakBase { .. } => -ln10 * a * (1.0 - a),
+        }
+    }
+}
+
+/// Water auto-ionization concentrations `([H⁺], [OH⁻])` in SI mol/m³ (= mM) at `ph` (25 °C).
+pub fn water_ions(ph: f64) -> (f64, f64) {
+    // 1 mol/L = 1000 mol/m³, so [H⁺] (mol/m³) = 10^(3 - pH), [OH⁻] = K_w / [H⁺] = 10^(pH - 11).
+    let ph_c = ph.clamp(0.0, 14.0);
+    let h = libm::pow(10.0, 3.0 - ph_c);
+    let oh = WATER_KW_SI / h;
+    (h, oh)
+}
+
+/// Solve local aqueous electroneutrality `[H⁺](pH) − [OH⁻](pH) + Σ z_i α_i(pH) c_i = 0` for
+/// `pH ∈ [0, 14]` given `(valence, acid_base, concentration_mol_per_m3)` per species.
+///
+/// Every term is strictly monotonically decreasing in `pH` (for `WeakAcid` with `z < 0`,
+/// `WeakBase` with `z > 0`, and water auto-ionization), so safeguarded Newton–bisection converges
+/// deterministically to `1e-12` in ≤ 25 iterations without ever diverging.
+pub fn solve_local_ph(species: &[(f64, AcidBase, f64)], initial_ph: f64) -> f64 {
+    let eval = |ph: f64| -> (f64, f64) {
+        let (h, oh) = water_ions(ph);
+        let ln10 = std::f64::consts::LN_10;
+        let mut g = h - oh;
+        let mut dg = -ln10 * (h + oh);
+        for &(z, ab, c) in species {
+            let c_pos = c.max(0.0);
+            if c_pos == 0.0 || z == 0.0 {
+                continue;
+            }
+            g += z * ab.ionized_fraction(ph) * c_pos;
+            dg += z * ab.d_fraction_dph(ph) * c_pos;
+        }
+        (g, dg)
+    };
+
+    let (mut lo, mut hi) = (0.0f64, 14.0f64);
+    let (g_lo, _) = eval(lo);
+    let (g_hi, _) = eval(hi);
+    if !(g_lo > 0.0) {
+        return lo;
+    }
+    if !(g_hi < 0.0) {
+        return hi;
+    }
+    let mut ph = initial_ph.clamp(lo + 1e-6, hi - 1e-6);
+    for _ in 0..64 {
+        let (g, dg) = eval(ph);
+        if g.abs() <= 1e-13 || (hi - lo) <= 1e-12 {
+            return ph;
+        }
+        if g > 0.0 {
+            lo = ph;
+        } else {
+            hi = ph;
+        }
+        let next = if dg < 0.0 && dg.is_finite() {
+            let cand = ph - g / dg;
+            if cand > lo && cand < hi { cand } else { 0.5 * (lo + hi) }
+        } else {
+            0.5 * (lo + hi)
+        };
+        if (next - ph).abs() <= 1e-12 {
+            return next;
+        }
+        ph = next;
+    }
+    0.5 * (lo + hi)
+}
+
+/// Coupling physics of an electrophoresis step.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CouplingMode {
+    /// Tier 1 (default): static ohmic electric field from material conductivity; species migrate
+    /// independently without altering local conductivity.
+    #[default]
+    Dilute,
+    /// Tier 2a: electroneutral Nernst–Planck with concentration-dependent ionic conductivity
+    /// `σ(c) = σ_bg + F Σ z_i μ_i c_i` and optional liquid-junction diffusion potential
+    /// `−F Σ z_i D_i ∇c_i`. When `counter_ion` names one species, its concentration is recovered
+    /// algebraically at every node from exact electroneutrality `Σ z_i c_i = 0` (strong-ion ITP).
+    Electroneutral {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counter_ion: Option<String>,
+        #[serde(default = "yes_bool")]
+        diffusion_potential: bool,
+        #[serde(default)]
+        background_conductivity: bool,
+    },
+    /// Tier 2b: electroneutral Nernst–Planck with local acid–base buffer dissociation equilibria
+    /// and dynamic pH (`[H⁺] − [OH⁻] + Σ z_i α_i(pH) c_i = 0`), for weak-buffer isotachophoresis
+    /// and discontinuous Laemmli stacking.
+    BufferEquilibrium {
+        #[serde(default = "yes_bool")]
+        diffusion_potential: bool,
+        #[serde(default)]
+        background_conductivity: bool,
+    },
+}
+
+fn yes_bool() -> bool {
+    true
+}
+
+/// Nonlinear Picard coupling settings for Tier 2 electroneutral / buffer-equilibrium steps.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ElectrophoresisNonlinear {
+    /// Maximum Picard iterations per time increment (or steady solve); default 25.
+    #[serde(default = "default_ep_max_iter")]
+    pub max_iterations: u32,
+    /// Relative L∞ convergence tolerance on both potential and species concentrations; default 1e-6.
+    #[serde(default = "default_ep_tol")]
+    pub tolerance: f64,
+    /// Under-relaxation factor ω ∈ (0, 1] applied to concentration updates (default 0.8).
+    #[serde(default = "default_ep_relax")]
+    pub relaxation: f64,
+}
+
+fn default_ep_max_iter() -> u32 {
+    25
+}
+fn default_ep_tol() -> f64 {
+    1e-6
+}
+fn default_ep_relax() -> f64 {
+    0.8
+}
+
+impl Default for ElectrophoresisNonlinear {
+    fn default() -> ElectrophoresisNonlinear {
+        ElectrophoresisNonlinear { max_iterations: default_ep_max_iter(), tolerance: default_ep_tol(), relaxation: default_ep_relax() }
+    }
+}
+
+impl ElectrophoresisNonlinear {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=500).contains(&self.max_iterations) {
+            return Err(Error::Invalid(format!("electrophoresis max_iterations must be in 1..=500, got {}", self.max_iterations)));
+        }
+        positive("electrophoresis nonlinear tolerance", self.tolerance)?;
+        if !(self.relaxation > 0.0 && self.relaxation <= 1.0 && self.relaxation.is_finite()) {
+            return Err(Error::Invalid(format!("electrophoresis relaxation must be in (0, 1], got {}", self.relaxation)));
+        }
+        Ok(())
     }
 }
 
@@ -650,6 +909,10 @@ pub struct Species {
     /// Initial concentration at t = 0 (for transient steps; ignored in steady steps unless used as
     /// reference).
     pub initial: InitialConcentration,
+    /// Acid–base dissociation model (strong electrolyte by default; `weak_acid` / `weak_base`
+    /// for dynamic pH buffer equilibria in Tier 2).
+    #[serde(default)]
+    pub acid_base: AcidBase,
 }
 
 impl Species {
@@ -659,6 +922,22 @@ impl Species {
         positive("species diffusivity", self.diffusivity)?;
         self.mobility.validate()?;
         self.initial.validate()?;
+        self.acid_base.validate()?;
+        match self.acid_base {
+            AcidBase::WeakAcid { .. } if !(self.valence < 0.0) => {
+                return Err(Error::Invalid(format!(
+                    "weak acid species `{}` must have negative anion valence z < 0, got {}",
+                    self.name, self.valence
+                )));
+            }
+            AcidBase::WeakBase { .. } if !(self.valence > 0.0) => {
+                return Err(Error::Invalid(format!(
+                    "weak base species `{}` must have positive cation valence z > 0, got {}",
+                    self.name, self.valence
+                )));
+            }
+            _ => {}
+        }
         Ok(())
     }
 }
@@ -677,12 +956,14 @@ pub enum IonPreset {
     Potassium,
     Sds,
     Edta,
+    Hepes,
+    Mops,
     BromophenolBlue,
     XyleneCyanol,
 }
 
 impl IonPreset {
-    pub const ALL: [IonPreset; 11] = [
+    pub const ALL: [IonPreset; 13] = [
         IonPreset::Tris,
         IonPreset::Borate,
         IonPreset::Acetate,
@@ -692,6 +973,8 @@ impl IonPreset {
         IonPreset::Potassium,
         IonPreset::Sds,
         IonPreset::Edta,
+        IonPreset::Hepes,
+        IonPreset::Mops,
         IonPreset::BromophenolBlue,
         IonPreset::XyleneCyanol,
     ];
@@ -708,20 +991,49 @@ impl IonPreset {
             IonPreset::Potassium => ("K", 1.0, 7.62e-8),
             IonPreset::Sds => ("SDS", -1.0, -2.40e-8),
             IonPreset::Edta => ("EDTA", -2.0, -4.80e-8),
+            // Good's buffers widely used as ITP trailing electrolytes (Hirokawa et al. 1983; Persat et al. 2009).
+            IonPreset::Hepes => ("HEPES", -1.0, -2.35e-8),
+            IonPreset::Mops => ("MOPS", -1.0, -2.69e-8),
             // Tracking dyes in 1% agarose (~300 bp and ~4000 bp equivalents).
             IonPreset::BromophenolBlue => ("BPB", -1.0, -2.55e-8),
             IonPreset::XyleneCyanol => ("XC", -1.0, -0.95e-8),
         }
     }
 
-    /// Build a [`Species`] with Nernst–Einstein diffusivity at `temperature` (K) and the gel's
-    /// obstruction factor.
+    /// Published 25 °C acid–base dissociation model (Hirokawa et al. 1983; Persat et al. 2009).
+    pub fn acid_base(self) -> AcidBase {
+        match self {
+            IonPreset::Tris => AcidBase::WeakBase { pka: 8.06 },
+            IonPreset::Borate => AcidBase::WeakAcid { pka: 9.24 },
+            IonPreset::Acetate => AcidBase::WeakAcid { pka: 4.76 },
+            IonPreset::Glycinate => AcidBase::WeakAcid { pka: 9.78 },
+            IonPreset::Hepes => AcidBase::WeakAcid { pka: 7.55 },
+            IonPreset::Mops => AcidBase::WeakAcid { pka: 7.20 },
+            IonPreset::Chloride
+            | IonPreset::Sodium
+            | IonPreset::Potassium
+            | IonPreset::Sds
+            | IonPreset::Edta
+            | IonPreset::BromophenolBlue
+            | IonPreset::XyleneCyanol => AcidBase::Strong,
+        }
+    }
+
+    /// Build a [`Species`] with Nernst–Einstein diffusivity at `temperature` (K), published
+    /// [`AcidBase`] dissociation constant, and the gel's obstruction factor.
     pub fn species(self, gel: GelKind, initial: InitialConcentration, temperature: f64) -> Species {
         let (name, z, mu_free) = self.data();
         let factor = gel.conductivity_factor();
         let mu = mu_free * factor;
         let d = (mu.abs() * GAS_CONSTANT * temperature / (z.abs() * FARADAY)).max(1.0e-12); // unit-factors: floor diffusivity in m²/s
-        Species { name: name.to_string(), valence: z, diffusivity: d, mobility: MobilityLaw::Constant { mobility: mu }, initial }
+        Species {
+            name: name.to_string(),
+            valence: z,
+            diffusivity: d,
+            mobility: MobilityLaw::Constant { mobility: mu },
+            initial,
+            acid_base: self.acid_base(),
+        }
     }
 }
 
@@ -780,6 +1092,7 @@ impl LadderPreset {
                         diffusivity: sds_protein_diffusivity(kda, total_percent, temperature),
                         mobility: MobilityLaw::SdsPageProtein { kda, total_percent, mu0: SDS_PROTEIN_FREE_MOBILITY },
                         initial: initial.clone(),
+                        acid_base: AcidBase::Strong,
                     })
                     .collect()
             }
@@ -811,6 +1124,7 @@ fn build_dna_ladder(sizes_bp: &[f64], gel: GelKind, initial: &InitialConcentrati
             diffusivity,
             mobility,
             initial: initial.clone(),
+            acid_base: AcidBase::Strong,
         });
     }
     Ok(out)
@@ -882,5 +1196,29 @@ mod tests {
             let expected_d = sp.mobility.evaluate(0.0).abs() * GAS_CONSTANT * REFERENCE_TEMPERATURE / (sp.valence.abs() * FARADAY);
             assert!((sp.diffusivity - expected_d).abs() <= 1e-15 * expected_d);
         }
+    }
+
+    #[test]
+    fn local_ph_solver_reproduces_water_and_henderson_hasselbalch() {
+        // Pure water: pH = 7.000.
+        let ph_water = solve_local_ph(&[], 7.5);
+        assert!((ph_water - 7.0).abs() < 1e-11, "pure water pH = {ph_water}");
+
+        // Half-neutralized Tris buffer (40 mM Tris pKa 8.06 + 20 mM HCl):
+        // Henderson–Hasselbalch gives pH ≈ pKa = 8.06 (exact when [OH⁻] ≪ 20 mM).
+        let ph_tris = solve_local_ph(&[(1.0, AcidBase::WeakBase { pka: 8.06 }, 40.0), (-1.0, AcidBase::Strong, 20.0)], 7.0);
+        assert!((ph_tris - 8.06).abs() < 1e-3, "half-neutralized Tris pH = {ph_tris}");
+
+        // Equimolar Tris (20 mM, pKa 8.06) + Glycine (20 mM, pKa 9.78):
+        // pH ≈ (8.06 + 9.78)/2 = 8.92.
+        let ph_tg = solve_local_ph(&[(1.0, AcidBase::WeakBase { pka: 8.06 }, 20.0), (-1.0, AcidBase::WeakAcid { pka: 9.78 }, 20.0)], 7.0);
+        assert!((ph_tg - 8.92).abs() < 1e-2, "equimolar Tris-Glycine pH = {ph_tg}");
+
+        // Smooth interface initial condition.
+        let iface = InitialConcentration::Interface { axis: 0, position: 0.012, width: 0.001, left: 10.0, right: 20.0 };
+        iface.validate().unwrap();
+        assert!((iface.evaluate([0.012, 0.0, 0.0], false) - 15.0).abs() < 1e-12);
+        assert!((iface.evaluate([0.0, 0.0, 0.0], false) - 10.0).abs() < 1e-8);
+        assert!((iface.evaluate([0.06, 0.0, 0.0], false) - 20.0).abs() < 1e-8);
     }
 }

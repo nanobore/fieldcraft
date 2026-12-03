@@ -114,6 +114,8 @@ impl StepResult {
 pub struct Pick {
     pub mode: usize,
     pub frame: Option<usize>,
+    /// Optional 0-based species index for electrophoresis concentration contours (`None` sums all species).
+    pub species: Option<usize>,
 }
 
 /// The temperature frame of a heat result `pick` asks for.
@@ -182,12 +184,16 @@ pub enum Field {
     CurrentDensity,
     /// Nodal volumetric Joule heating Q = J · E (W/m³).
     JouleHeating,
-    /// Summed nodal species concentration across all species (electrophoresis steps).
+    /// Summed nodal species concentration across all species, or one species when selected (electrophoresis steps).
     Concentration,
+    /// Nodal ionic conductivity σ(c) (S/m) in coupled Tier 2 electrophoresis steps.
+    Conductivity,
+    /// Nodal pH in weak-buffer equilibrium electrophoresis steps.
+    Ph,
 }
 
 impl Field {
-    pub const ALL: [Field; 32] = [
+    pub const ALL: [Field; 34] = [
         Field::Displacement,
         Field::DisplacementX,
         Field::DisplacementY,
@@ -220,6 +226,8 @@ impl Field {
         Field::CurrentDensity,
         Field::JouleHeating,
         Field::Concentration,
+        Field::Conductivity,
+        Field::Ph,
     ];
 
     /// The id commands take (`von_mises`…).
@@ -254,6 +262,8 @@ impl Field {
             Field::CurrentDensity => "current_density",
             Field::JouleHeating => "joule_heating",
             Field::Concentration => "concentration",
+            Field::Conductivity => "conductivity",
+            Field::Ph => "ph",
         }
     }
 
@@ -288,6 +298,8 @@ impl Field {
             Field::CurrentDensity => "Current density magnitude",
             Field::JouleHeating => "Joule heating",
             Field::Concentration => "Concentration",
+            Field::Conductivity => "Ionic conductivity",
+            Field::Ph => "pH",
         }
     }
 
@@ -304,7 +316,8 @@ impl Field {
             Field::ElectricPotential => Quantity::ElectricPotential,
             Field::CurrentDensity => Quantity::CurrentDensity,
             Field::JouleHeating => Quantity::HeatGeneration,
-            Field::Concentration => Quantity::Dimensionless,
+            Field::Concentration | Field::Ph => Quantity::Dimensionless,
+            Field::Conductivity => Quantity::ElectricConductivity,
             // A status code; a cavity mode's field, normalised.
             Field::ContactStatus | Field::Electric(_) => return None,
             Field::ContactPressure
@@ -392,13 +405,18 @@ impl Field {
                 | Field::CurrentDensity
                 | Field::JouleHeating
                 | Field::Concentration
+                | Field::Conductivity
+                | Field::Ph
         ) && !self.is_contact()
             && !self.is_electromagnetic()
     }
 
     /// Whether it is an electric conduction or species transport quantity.
     pub fn is_electric(self) -> bool {
-        matches!(self, Field::ElectricPotential | Field::CurrentDensity | Field::JouleHeating | Field::Concentration)
+        matches!(
+            self,
+            Field::ElectricPotential | Field::CurrentDensity | Field::JouleHeating | Field::Concentration | Field::Conductivity | Field::Ph
+        )
     }
 
     /// Whether it is an electromagnetic quantity.
@@ -451,8 +469,8 @@ impl Field {
                 ]
                 .into_iter();
             }
-            Kind::Electrophoresis(_) => {
-                return vec![
+            Kind::Electrophoresis(ep) => {
+                let mut fields = vec![
                     Field::Concentration,
                     Field::ElectricPotential,
                     Field::Electric(ElectricField::Magnitude),
@@ -461,8 +479,14 @@ impl Field {
                     Field::Electric(ElectricField::Z),
                     Field::CurrentDensity,
                     Field::JouleHeating,
-                ]
-                .into_iter();
+                ];
+                if !ep.conductivity_frames.is_empty() {
+                    fields.push(Field::Conductivity);
+                }
+                if !ep.ph_frames.is_empty() {
+                    fields.push(Field::Ph);
+                }
+                return fields.into_iter();
             }
         };
         Field::ALL
@@ -575,6 +599,9 @@ pub struct ResultsView {
     /// The field frame shown (explicit steps); `None` is the last.
     #[serde(default)]
     pub frame: Option<usize>,
+    /// Optional 0-based species index for electrophoresis concentration contours (`None` sums all species).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub species: Option<usize>,
     /// Animate the deformation (a mode swings through ±, a static step grows from 0).
     pub animate: bool,
     /// A fluid step's slice, surface colours and streamlines.
@@ -625,13 +652,14 @@ impl ResultsView {
             range_max: None,
             mode: 1,
             frame: None,
+            species: None,
             animate: false,
             flow,
         }
     }
 
     pub fn pick(&self) -> Pick {
-        Pick { mode: self.mode, frame: self.frame }
+        Pick { mode: self.mode, frame: self.frame, species: self.species }
     }
 
     /// The contour bands for a field ranging from `min` to `max`, clamped to the view's range.
@@ -795,7 +823,14 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         },
         Field::ElectricPotential => match r.kind() {
             Kind::Electric(el) => Ok(el.potential.clone()),
-            Kind::Electrophoresis(ep) => Ok(ep.electric.potential.clone()),
+            Kind::Electrophoresis(ep) => {
+                let last = ep.times.len().saturating_sub(1);
+                let k = pick.frame.unwrap_or(last);
+                if k >= ep.times.len() {
+                    return Err(EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)));
+                }
+                Ok(ep.potential_at_frame(k).to_vec())
+            }
             _ => Err(unavailable()),
         },
         Field::CurrentDensity => match r.kind() {
@@ -815,6 +850,11 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
                 if k >= ep.times.len() {
                     return Err(EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)));
                 }
+                if let Some(idx) = pick.species {
+                    let sp = ep.species.get(idx).ok_or_else(|| EngineError::Params(format!("step `{}` has no species at index {idx}", ep.step)))?;
+                    let frame = sp.frames.get(k).ok_or_else(|| EngineError::Params(format!("species `{}` has no frame {k}", sp.name)))?;
+                    return Ok(frame.clone());
+                }
                 let mut sum = vec![0.0; ep.nodes.len()];
                 for sp in &ep.species {
                     if let Some(frame) = sp.frames.get(k) {
@@ -824,6 +864,26 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
                     }
                 }
                 Ok(sum)
+            }
+            _ => Err(unavailable()),
+        },
+        Field::Conductivity => match r.kind() {
+            Kind::Electrophoresis(ep) if !ep.conductivity_frames.is_empty() => {
+                let last = ep.times.len().saturating_sub(1);
+                let k = pick.frame.unwrap_or(last);
+                ep.conductivity_at_frame(k)
+                    .map(|f| f.to_vec())
+                    .ok_or_else(|| EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)))
+            }
+            _ => Err(unavailable()),
+        },
+        Field::Ph => match r.kind() {
+            Kind::Electrophoresis(ep) if !ep.ph_frames.is_empty() => {
+                let last = ep.times.len().saturating_sub(1);
+                let k = pick.frame.unwrap_or(last);
+                ep.ph_at_frame(k)
+                    .map(|f| f.to_vec())
+                    .ok_or_else(|| EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)))
             }
             _ => Err(unavailable()),
         },
@@ -1042,6 +1102,10 @@ impl Session {
             Kind::Electric(_) => {}
             Kind::Electrophoresis(ep) => {
                 out["frames"] = ep.times.iter().map(|t| time(*t)).collect();
+                out["species"] = ep.species.iter().map(|sp| json!(sp.name)).collect();
+                if let Some(name) = v.species.and_then(|idx| ep.species.get(idx)).map(|sp| &sp.name) {
+                    out["selected_species"] = json!(name);
+                }
                 let k = v.frame.unwrap_or(ep.times.len().saturating_sub(1));
                 if let Some(&t) = ep.times.get(k) {
                     out["time"] = json!(time(t));
@@ -1180,7 +1244,7 @@ mod tests {
         let Kind::Static(st) = r.kind() else { panic!() };
         let h = st.nonlinear.as_ref().unwrap();
         assert_eq!(h.frames.len(), 4, "λ 0, 1/3, 2/3, 1");
-        let at = |field, k| field_values(&s.model, r, field, Pick { mode: 1, frame: Some(k) }).unwrap();
+        let at = |field, k| field_values(&s.model, r, field, Pick { mode: 1, frame: Some(k), species: None }).unwrap();
         let largest = |v: Vec<f64>| v.into_iter().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max);
         // Stored in SI: 10 MPa at λ = 1.
         let full = 10.0e6;
@@ -1198,10 +1262,13 @@ mod tests {
             }
         }
         // Frame 1 is its own state, not the final one; the last frame is the final state.
-        let final_vm = field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None }).unwrap();
+        let final_vm = field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None, species: None }).unwrap();
         assert_ne!(at(Field::VonMises, 1), final_vm);
         assert_eq!(at(Field::VonMises, 3), final_vm);
-        assert_eq!(at(Field::ContactPressure, 3), field_values(&s.model, r, Field::ContactPressure, Pick { mode: 1, frame: None }).unwrap());
+        assert_eq!(
+            at(Field::ContactPressure, 3),
+            field_values(&s.model, r, Field::ContactPressure, Pick { mode: 1, frame: None, species: None }).unwrap()
+        );
         // The display follows the frame.
         s.execute("results.contour", &json!({"step": "Thirds", "field": "contact_pressure"})).unwrap();
         let reply = s.execute("results.frame", &json!({"frame": 1})).unwrap();
@@ -1231,10 +1298,13 @@ mod tests {
         assert_eq!(h.frames.len(), 4, "λ 0, 1/3, 2/3, 1");
         assert!(h.frames.iter().all(|f| !f.has_stress() && f.contacts.len() == st.contacts.len()), "contact states without stresses");
         assert!(!st.stress.is_empty(), "the final stress is kept as before");
-        let at = |field, k| field_values(&s.model, r, field, Pick { mode: 1, frame: Some(k) });
+        let at = |field, k| field_values(&s.model, r, field, Pick { mode: 1, frame: Some(k), species: None });
         let e = at(Field::VonMises, 1).unwrap_err().to_string();
         assert!(e.contains("not saved at nonlinear increment 1") && e.contains("output requests stress"), "{e}");
-        assert_eq!(at(Field::VonMises, 3).unwrap(), field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None }).unwrap());
+        assert_eq!(
+            at(Field::VonMises, 3).unwrap(),
+            field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None, species: None }).unwrap()
+        );
         let pressure = at(Field::ContactPressure, 1).unwrap().into_iter().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max);
         assert!((pressure - 10.0e6 / 3.0).abs() < 1e-2 * 10.0e6, "{pressure}");
         // results.xy plots the contact fields over the path, not the stresses.
@@ -1264,22 +1334,24 @@ mod tests {
         let last = bare.nonlinear.as_ref().unwrap().frames.len() - 1;
         let bare = StepResult::Implicit(fieldcraft_solver::StepResult::Static(bare));
         for field in Field::ALL.into_iter().filter(|f| f.is_stress()) {
-            let e = field_values(&s.model, &bare, field, Pick { mode: 1, frame: Some(0) }).unwrap_err().to_string();
+            let e = field_values(&s.model, &bare, field, Pick { mode: 1, frame: Some(0), species: None }).unwrap_err().to_string();
             assert!(e.contains("not saved at nonlinear increment 0"), "{e}");
         }
-        assert!(field_values(&s.model, &bare, Field::Displacement, Pick { mode: 1, frame: Some(0) }).unwrap().iter().all(|v| *v == 0.0));
-        let final_values = field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None }).unwrap();
-        assert_eq!(field_values(&s.model, &bare, Field::VonMises, Pick { mode: 1, frame: Some(last) }).unwrap(), final_values);
+        assert!(
+            field_values(&s.model, &bare, Field::Displacement, Pick { mode: 1, frame: Some(0), species: None }).unwrap().iter().all(|v| *v == 0.0)
+        );
+        let final_values = field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: None, species: None }).unwrap();
+        assert_eq!(field_values(&s.model, &bare, Field::VonMises, Pick { mode: 1, frame: Some(last), species: None }).unwrap(), final_values);
         let Kind::Static(b) = bare.kind() else { panic!() };
         let mut capped = b.clone();
         capped.nonlinear.as_mut().unwrap().frames.pop();
         let capped = StepResult::Implicit(fieldcraft_solver::StepResult::Static(capped));
         assert!(
-            field_values(&s.model, &capped, Field::VonMises, Pick { mode: 1, frame: Some(last - 1) }).is_err(),
+            field_values(&s.model, &capped, Field::VonMises, Pick { mode: 1, frame: Some(last - 1), species: None }).is_err(),
             "a truncated history's last frame is not the final state"
         );
         // With its fields, frame 0 is the unloaded state.
-        assert!(field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: Some(0) }).unwrap().iter().all(|v| *v == 0.0));
+        assert!(field_values(&s.model, r, Field::VonMises, Pick { mode: 1, frame: Some(0), species: None }).unwrap().iter().all(|v| *v == 0.0));
     }
 
     #[test]
@@ -1290,8 +1362,8 @@ mod tests {
         s.execute("solve.frequency", &json!({})).unwrap();
         let (bend, current) = s.latest_result("Bend").unwrap();
         assert!(current);
-        let mag = field_values(&s.model, bend, Field::Displacement, Pick { mode: 1, frame: None }).unwrap();
-        let uz = field_values(&s.model, bend, Field::DisplacementZ, Pick { mode: 1, frame: None }).unwrap();
+        let mag = field_values(&s.model, bend, Field::Displacement, Pick { mode: 1, frame: None, species: None }).unwrap();
+        let uz = field_values(&s.model, bend, Field::DisplacementZ, Pick { mode: 1, frame: None, species: None }).unwrap();
         assert_eq!(mag.len(), bend.nodes().len());
         for (m, z) in mag.iter().zip(&uz) {
             assert!(*m >= z.abs() - 1e-12);
@@ -1300,9 +1372,9 @@ mod tests {
         let ((lo_node, lo), (_, hi)) = range(bend.nodes(), &uz).unwrap();
         assert!(lo < -3.8e-3 && hi.abs() < 1e-15, "{lo} {hi}");
         assert!([11, 22, 33, 44].contains(&lo_node), "{lo_node}");
-        let vm = field_values(&s.model, bend, Field::VonMises, Pick { mode: 1, frame: None }).unwrap();
-        let max = field_values(&s.model, bend, Field::MaxPrincipal, Pick { mode: 1, frame: None }).unwrap();
-        let min = field_values(&s.model, bend, Field::MinPrincipal, Pick { mode: 1, frame: None }).unwrap();
+        let vm = field_values(&s.model, bend, Field::VonMises, Pick { mode: 1, frame: None, species: None }).unwrap();
+        let max = field_values(&s.model, bend, Field::MaxPrincipal, Pick { mode: 1, frame: None, species: None }).unwrap();
+        let min = field_values(&s.model, bend, Field::MinPrincipal, Pick { mode: 1, frame: None, species: None }).unwrap();
         for ((v, a), b) in vm.iter().zip(&max).zip(&min) {
             assert!(a >= b && *v >= 0.0, "{v} {a} {b}");
         }
@@ -1310,12 +1382,15 @@ mod tests {
         assert_eq!(Field::available(modes).count(), 4);
         assert_eq!(
             Field::available(bend).count(),
-            Field::ALL.len() - 18,
+            Field::ALL.len() - 20,
             "all but velocity, pressure, the thermal, the contact, the electric and the electrophoresis fields"
         );
-        assert!(field_values(&s.model, modes, Field::VonMises, Pick { mode: 1, frame: None }).is_err());
-        assert!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 9, frame: None }).is_err());
-        assert_eq!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 2, frame: None }).unwrap().len(), modes.nodes().len());
+        assert!(field_values(&s.model, modes, Field::VonMises, Pick { mode: 1, frame: None, species: None }).is_err());
+        assert!(field_values(&s.model, modes, Field::Displacement, Pick { mode: 9, frame: None, species: None }).is_err());
+        assert_eq!(
+            field_values(&s.model, modes, Field::Displacement, Pick { mode: 2, frame: None, species: None }).unwrap().len(),
+            modes.nodes().len()
+        );
         // An edit leaves the results stale, not gone.
         s.execute("model.material.edit", &json!({"name": "Mat", "elastic": {"type": "isotropic", "young": 2000, "poisson": 0}, "density": 1}))
             .unwrap();

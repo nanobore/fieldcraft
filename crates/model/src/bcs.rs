@@ -291,6 +291,15 @@ pub enum BoundaryCondition {
     /// A prescribed concentration of one species (`species`) at the target set's nodes, in
     /// electrophoresis steps.
     Concentration { target: Target, species: String, value: f64 },
+    /// Open advective outflow (`-D ∇c · n = 0`) on the target set's boundary faces (3D) or edges
+    /// (2D) in electrophoresis steps: allows migrating bands to exit cleanly when `v · n > 0`
+    /// without piling up at the boundary while remaining sealed to inflow (`max(v · n, 0)`).
+    /// Applies to every species in the step when `species` is `None`.
+    SpeciesOutflow {
+        target: Target,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        species: Option<String>,
+    },
 }
 
 fn one() -> f64 {
@@ -588,7 +597,8 @@ impl BoundaryCondition {
             | BoundaryCondition::Frictionless { target }
             | BoundaryCondition::Cylindrical { target, .. }
             | BoundaryCondition::ElectricPotential { target, .. }
-            | BoundaryCondition::Concentration { target, .. } => target,
+            | BoundaryCondition::Concentration { target, .. }
+            | BoundaryCondition::SpeciesOutflow { target, .. } => target,
         }
     }
 
@@ -599,6 +609,7 @@ impl BoundaryCondition {
             BoundaryCondition::Temperature { .. }
             | BoundaryCondition::ElectricPotential { .. }
             | BoundaryCondition::Concentration { .. }
+            | BoundaryCondition::SpeciesOutflow { .. }
             | BoundaryCondition::PerfectConductor { .. }
             | BoundaryCondition::Conductor { .. }
             | BoundaryCondition::WaveguidePort { .. }
@@ -626,7 +637,8 @@ impl BoundaryCondition {
             | BoundaryCondition::Symmetry { .. }
             | BoundaryCondition::PerfectConductor { .. }
             | BoundaryCondition::Conductor { .. }
-            | BoundaryCondition::WaveguidePort { .. } => false,
+            | BoundaryCondition::WaveguidePort { .. }
+            | BoundaryCondition::SpeciesOutflow { .. } => false,
         }
     }
 
@@ -635,9 +647,12 @@ impl BoundaryCondition {
         matches!(self, BoundaryCondition::Temperature { .. })
     }
 
-    /// Whether it prescribes electric potential or species concentration.
+    /// Whether it prescribes electric potential, species concentration, or species outflow.
     pub fn is_electric(&self) -> bool {
-        matches!(self, BoundaryCondition::ElectricPotential { .. } | BoundaryCondition::Concentration { .. })
+        matches!(
+            self,
+            BoundaryCondition::ElectricPotential { .. } | BoundaryCondition::Concentration { .. } | BoundaryCondition::SpeciesOutflow { .. }
+        )
     }
 
     /// Whether it holds translations along directions of its own at each node (a frictionless or
@@ -673,6 +688,7 @@ impl BoundaryCondition {
             BoundaryCondition::Temperature { value, .. } => (dof == TEMPERATURE_DOF).then_some(*value),
             BoundaryCondition::ElectricPotential { value, .. } => (dof == ELECTRIC_POTENTIAL_DOF).then_some(*value),
             BoundaryCondition::Concentration { .. }
+            | BoundaryCondition::SpeciesOutflow { .. }
             | BoundaryCondition::PerfectConductor { .. }
             | BoundaryCondition::Conductor { .. }
             | BoundaryCondition::WaveguidePort { .. } => None,
@@ -739,6 +755,14 @@ impl BoundaryCondition {
             crate::nonnegative("concentration", *value)?;
             if let Target::ReferencePoint(r) = target {
                 return Err(Error::Invalid(format!("reference points have no concentration (`{r}`); prescribe it on a set")));
+            }
+        }
+        if let BoundaryCondition::SpeciesOutflow { target, species } = self {
+            if let Some(sp) = species {
+                crate::check_name("species", sp)?;
+            }
+            if let Target::ReferencePoint(r) = target {
+                return Err(Error::Invalid(format!("reference points have no species outflow (`{r}`); apply it on a boundary set")));
             }
         }
         if let BoundaryCondition::Displacement { values, .. } = self {

@@ -268,7 +268,7 @@ impl Quantities for BoundaryCondition {
             }
             BoundaryCondition::Temperature { target: _, value } => f(Q::Temperature, value),
             BoundaryCondition::ElectricPotential { target: _, value } => f(Q::ElectricPotential, value),
-            BoundaryCondition::Concentration { target: _, species: _, value: _ } => {}
+            BoundaryCondition::Concentration { target: _, species: _, value: _ } | BoundaryCondition::SpeciesOutflow { target: _, species: _ } => {}
             BoundaryCondition::Frictionless { target: _ } => {}
             // The axis's direction is a ratio; its point and the held displacements are lengths.
             BoundaryCondition::Cylindrical { target: _, origin, axis: _, radial, axial, tangential } => {
@@ -544,6 +544,10 @@ impl Quantities for Step {
                         crate::InitialConcentration::Box { min, max, .. } => {
                             each(min, Q::Length, f);
                             each(max, Q::Length, f);
+                        }
+                        crate::InitialConcentration::Interface { position, width, .. } => {
+                            f(Q::Length, position);
+                            f(Q::Length, width);
                         }
                         crate::InitialConcentration::Uniform { .. } | crate::InitialConcentration::Set { .. } => {}
                     }

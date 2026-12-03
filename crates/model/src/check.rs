@@ -764,10 +764,22 @@ impl Model {
                     if let Procedure::Electrophoresis(ep) = &s.procedure {
                         let species_names: BTreeSet<&str> = ep.species.iter().map(|sp| sp.name.as_str()).collect();
                         for b_name in &s.boundary_conditions {
-                            if let Some(BoundaryCondition::Concentration { species, .. }) = self.boundary_conditions.get(b_name)
-                                && !species_names.contains(species.as_str())
-                            {
-                                d.error(&subject, format!("boundary condition `{b_name}` prescribes species `{species}`, which is not in this step"));
+                            match self.boundary_conditions.get(b_name) {
+                                Some(BoundaryCondition::Concentration { species, .. }) if !species_names.contains(species.as_str()) => {
+                                    d.error(
+                                        &subject,
+                                        format!("boundary condition `{b_name}` prescribes species `{species}`, which is not in this step"),
+                                    );
+                                }
+                                Some(BoundaryCondition::SpeciesOutflow { species: Some(species), .. })
+                                    if !species_names.contains(species.as_str()) =>
+                                {
+                                    d.error(
+                                        &subject,
+                                        format!("boundary condition `{b_name}` applies outflow to species `{species}`, which is not in this step"),
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                         for l_name in &s.loads {

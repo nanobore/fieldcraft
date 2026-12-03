@@ -485,12 +485,29 @@ fn check_ref(r: SolvedRef<'_>) -> std::result::Result<(), String> {
             if ep.electric.nodes != ep.nodes {
                 return Err("electric sub-result nodes do not match electrophoresis nodes".into());
             }
+            let frames = ep.times.len();
+            let nodes = ep.nodes.len();
             for sp in &ep.species {
-                if sp.frames.len() != ep.times.len() {
-                    return Err(format!("species `{}` has {} frames for {} times", sp.name, sp.frames.len(), ep.times.len()));
+                if sp.frames.len() != frames {
+                    return Err(format!("species `{}` has {} frames for {frames} times", sp.name, sp.frames.len()));
+                }
+                if !sp.eluted_flux_history.is_empty() && sp.eluted_flux_history.len() != frames {
+                    return Err(format!("species `{}` has {} eluted flux samples for {frames} times", sp.name, sp.eluted_flux_history.len()));
                 }
                 for f in &sp.frames {
-                    lengths(ep.nodes.len(), &[("a concentration frame", f.len(), false)])?;
+                    lengths(nodes, &[("a concentration frame", f.len(), false)])?;
+                }
+            }
+            for (what, series) in
+                [("potential frames", &ep.potential_frames), ("conductivity frames", &ep.conductivity_frames), ("pH frames", &ep.ph_frames)]
+            {
+                if !series.is_empty() {
+                    if series.len() != frames {
+                        return Err(format!("electrophoresis result has {} {what} for {frames} times", series.len()));
+                    }
+                    for f in series {
+                        lengths(nodes, &[(what, f.len(), false)])?;
+                    }
                 }
             }
             Ok(())

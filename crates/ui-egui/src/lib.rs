@@ -1275,7 +1275,7 @@ impl ModelApp {
             }
             // A failure (a stale result) leaves no probe, as a click would.
             if let Ok(reply) = self.session.execute("solve.probe", &params) {
-                let pick = fieldcraft_engine::results::Pick { mode: old.mode, frame: old.frame };
+                let pick = fieldcraft_engine::results::Pick { mode: old.mode, frame: old.frame, species: None };
                 self.probe = Some(self.read_probe(&reply, old.node, old.step, pick));
             }
         }
@@ -3026,7 +3026,7 @@ fn probe_rows(reply: &Value, plot: Option<&results::Plot>, units: &DisplaySystem
     // The largest displacement of the result shown, in the display units: the scale round-off
     // is read against.
     let largest = plot.map_or(0.0, |p| {
-        let si = displacements(&p.result, Pick { mode, frame: p.pick.frame })
+        let si = displacements(&p.result, Pick { mode, frame: p.pick.frame, species: None })
             .map_or(0.0, |u| u.iter().map(|v| magnitude(*v)).filter(|m| m.is_finite()).fold(0.0, f64::max));
         Field::Displacement.shown(&p.result, si, units)
     });

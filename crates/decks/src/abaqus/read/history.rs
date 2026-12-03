@@ -579,6 +579,9 @@ fn boundary_identity(boundary: &BoundaryCondition) -> String {
         BoundaryCondition::Concentration { target, species, value } => {
             format!("concentration:{species}:{:016x}:{}", value.to_bits(), target_key(target))
         }
+        BoundaryCondition::SpeciesOutflow { target, species } => {
+            format!("species_outflow:{}:{}", species.as_deref().unwrap_or("*"), target_key(target))
+        }
     }
 }
 
@@ -1350,6 +1353,9 @@ mod tests {
                 }
                 BoundaryCondition::Concentration { target, species, value } => {
                     format!("concentration:{species}:{:?}:{value:?}", roundtrip_target_nodes(model, target))
+                }
+                BoundaryCondition::SpeciesOutflow { target, species } => {
+                    format!("species_outflow:{}:{:?}", species.as_deref().unwrap_or("*"), roundtrip_target_nodes(model, target))
                 }
             })
             .collect()
@@ -2212,7 +2218,8 @@ mod tests {
                     | BoundaryCondition::Frictionless { .. }
                     | BoundaryCondition::Cylindrical { .. }
                     | BoundaryCondition::ElectricPotential { .. }
-                    | BoundaryCondition::Concentration { .. } => {
+                    | BoundaryCondition::Concentration { .. }
+                    | BoundaryCondition::SpeciesOutflow { .. } => {
                         continue;
                     }
                 };

@@ -485,15 +485,22 @@ fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
                 "name": sp.name,
                 "initial_centroid": sp.centroid_history.first(),
                 "final_centroid": sp.centroid_history.last(),
+                "initial_spread": sp.spread_history.first(),
                 "final_spread": sp.spread_history.last(),
                 "peak_position": sp.peak_position,
                 "peak_concentration": sp.peak_concentration,
                 "initial_mass": sp.mass_history.first(),
                 "final_mass": sp.mass_history.last(),
+                "total_eluted": sp.total_eluted,
                 "gmres_iterations": sp.gmres_iterations,
             })
         })
         .collect();
+    let ph_range = r.ph_frames.last().filter(|f| !f.is_empty()).map(|f| {
+        let lo = f.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        [lo, hi]
+    });
     let summary = json!({
         "step": r.step,
         "dofs": r.electric.stats.dofs,
@@ -503,6 +510,8 @@ fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
         "max_potential": largest(r.nodes.iter().copied().zip(r.electric.potential.iter().copied())),
         "electrodes": electrodes,
         "total_power": r.electric.total_power,
+        "picard_iterations": r.picard_iterations,
+        "ph_range": ph_range,
         "species": species,
         "warnings": r.warnings,
     });
@@ -1745,6 +1754,7 @@ fn probe_quantity(r: &StepResult, display: &fieldcraft_model::DisplaySystem, key
         "potential" | "electric_potential" | "voltage" => Q::ElectricPotential,
         "electric_field" => Q::ElectricField,
         "current_density" => Q::CurrentDensity,
+        "conductivity" => Q::ElectricConductivity,
         "current" => Q::ElectricCurrent,
         "joule_heating" => Q::HeatGeneration,
         "velocity" => Q::Velocity,
@@ -1883,7 +1893,7 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
         }
         ImplicitResult::Heat(r) => {
             let frame = opt::<usize>(p, "frame")?.unwrap_or(r.frames.len().saturating_sub(1));
-            let (time, t) = crate::results::heat_frame(r, crate::results::Pick { mode: 1, frame: Some(frame) })?;
+            let (time, t) = crate::results::heat_frame(r, crate::results::Pick { mode: 1, frame: Some(frame), species: None })?;
             let flux = r.flux_at(model, frame)?;
             let out = nodes
                 .iter()
@@ -1921,6 +1931,9 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
             let time = r.times.get(frame).copied().ok_or_else(|| {
                 EngineError::Params(format!("step `{step}` has frames 0 to {}; there is no frame {frame}", r.times.len().saturating_sub(1)))
             })?;
+            let phi_frame = r.potential_at_frame(frame);
+            let cond_frame = r.conductivity_at_frame(frame);
+            let ph_frame = r.ph_at_frame(frame);
             let out = nodes
                 .iter()
                 .map(|&l| {
@@ -1931,14 +1944,21 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                             conc.insert(sp.name.clone(), json!(v));
                         }
                     }
-                    Ok(json!({
+                    let mut entry = json!({
                         "node": l,
-                        "potential": r.electric.potential.get(i),
+                        "potential": phi_frame.get(i),
                         "electric_field": r.electric.electric_field.get(i),
                         "current_density": r.electric.current_density.get(i),
                         "joule_heating": r.electric.joule_heating.get(i),
                         "concentrations": conc,
-                    }))
+                    });
+                    if let Some(sigma) = cond_frame.and_then(|c| c.get(i)) {
+                        entry["conductivity"] = json!(sigma);
+                    }
+                    if let Some(ph) = ph_frame.and_then(|f| f.get(i)) {
+                        entry["ph"] = json!(ph);
+                    }
+                    Ok(entry)
                 })
                 .collect::<Result<Vec<Value>>>()?;
             return Ok(json!({"step": step, "time": time, "nodes": out}));

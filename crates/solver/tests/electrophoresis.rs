@@ -13,8 +13,9 @@
 use std::collections::BTreeSet;
 
 use fieldcraft_model::{
-    BoundaryCondition, BufferPreset, Electric, Electrophoresis, ElectrophoresisTransient, ElementKind, Formulation, GelKind, InitialConcentration,
-    LadderPreset, Load, Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target,
+    AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Electric, Electrophoresis, ElectrophoresisNonlinear,
+    ElectrophoresisTransient, ElementKind, FARADAY, Formulation, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset, LadderPreset, Load,
+    Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target, dna_agarose_diffusivity,
     gel_material,
 };
 use fieldcraft_solver::{Limits, solve_electric, solve_electrophoresis};
@@ -258,6 +259,7 @@ fn gaussian_band_drift_diffusion_matches_analytic_solution() {
         diffusivity: diff,
         mobility: MobilityLaw::Constant { mobility: mu },
         initial: InitialConcentration::Gaussian { center: [x0, 0.0, 0.0], sigma: [sigma0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
     };
     let ep = Electrophoresis {
         species: vec![sp],
@@ -265,6 +267,8 @@ fn gaussian_band_drift_diffusion_matches_analytic_solution() {
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step = Step::new("DriftDiff", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -314,11 +318,14 @@ fn steady_state_advection_diffusion_matches_peclet_closed_form() {
             diffusivity: diff,
             mobility: MobilityLaw::Constant { mobility: mu },
             initial: InitialConcentration::Uniform { value: 0.0 },
+            acid_base: AcidBase::Strong,
         }],
         transient: None,
         electroosmotic: false,
         joule_heating: false,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step = Step::new("SteadyAD", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v", "c_in", "c_out"]);
@@ -361,6 +368,8 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step_tae = Step::new("LadderTAE", Procedure::Electrophoresis(ep_tae));
     step_tae.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -397,6 +406,8 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step_tbe = Step::new("LadderTBE3D", Procedure::Electrophoresis(ep_tbe));
     step_tbe.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -430,6 +441,8 @@ fn page_dna_and_sds_page_protein_ladder_separation() {
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step = Step::new("SdsPage", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -461,6 +474,7 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
         diffusivity: 5e-12,
         mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: -3.7e-8 },
         initial: well,
+        acid_base: AcidBase::Strong,
     };
     let ep = Electrophoresis {
         species: vec![sp.clone()],
@@ -468,6 +482,8 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
     };
     let mut step = Step::new("Det", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -478,8 +494,15 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
     assert_eq!(r1, r4, "electrophoresis must be bit-for-bit identical across thread counts");
 
     // Hostile: steady electrophoresis with no concentration BC must return an error, never panic.
-    let ep_steady =
-        Electrophoresis { species: vec![sp], transient: None, electroosmotic: false, joule_heating: false, temperature: REFERENCE_TEMPERATURE };
+    let ep_steady = Electrophoresis {
+        species: vec![sp],
+        transient: None,
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+    };
     let mut bad = Step::new("BadSteady", Procedure::Electrophoresis(ep_steady));
     bad.boundary_conditions = bset(&["cathode_v", "anode_v"]);
     m.add_step(bad, None).unwrap();
@@ -488,4 +511,377 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
     // Hostile: electric conduction with no voltage BC must return Singular, never panic.
     m.add_step(Step::new("NoVolt", Procedure::ElectricConduction {}), None).unwrap();
     assert!(solve_electric(&m, Some("NoVolt"), &Limits::default()).is_err());
+}
+
+#[test]
+fn open_outflow_2d_and_3d_elutes_band_cleanly_without_pileup() {
+    // A Gaussian band launched at x0 = 15 mm in a 40 mm channel at v = 2e-5 m/s reaches the
+    // exit at t = (40 - 15) mm / 0.02 mm/s = 1250 s; by t = 2200 s it should have completely
+    // exited with exact mass conservation (final_mass + total_eluted == initial_mass) and zero
+    // boundary pileup.
+    let (lx, ly, lz) = (0.040, 0.008, 0.004);
+    let voltage = 20.0; // E_x = -500 V/m
+    let mu = -4.0e-8; // v_x = +2.0e-5 m/s
+    let diff = 1.0e-10;
+    let x0 = 0.015;
+    let sigma0 = 0.0015;
+    let t_end = 2200.0;
+
+    let mat = Material { electric: Some(Electric::isotropic(0.12)), ..Material::default() };
+    let sp = Species {
+        name: "band".into(),
+        valence: -1.0,
+        diffusivity: diff,
+        mobility: MobilityLaw::Constant { mobility: mu },
+        initial: InitialConcentration::Gaussian { center: [x0, 0.0, 0.0], sigma: [sigma0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+
+    for is_3d in [false, true] {
+        let mut m = if is_3d { rect_channel_3d(lx, ly, lz, 40, 2, 1, mat.clone()) } else { rect_channel_2d(lx, ly, lz, 60, 2, mat.clone()) };
+        m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+        m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: voltage }).unwrap();
+        m.add_boundary_condition("exit_open", BoundaryCondition::SpeciesOutflow { target: Target::Set("anode".into()), species: None }).unwrap();
+
+        let ep = Electrophoresis {
+            species: vec![sp.clone()],
+            transient: Some(ElectrophoresisTransient { end_time: t_end, increment: 20.0, theta: 0.5, frames: 23 }),
+            electroosmotic: false,
+            joule_heating: false,
+            temperature: REFERENCE_TEMPERATURE,
+            coupling: CouplingMode::Dilute,
+            nonlinear: ElectrophoresisNonlinear::default(),
+        };
+        let mut step = Step::new("Elute", Procedure::Electrophoresis(ep));
+        step.boundary_conditions = bset(&["cathode_v", "anode_v", "exit_open"]);
+        m.add_step(step, None).unwrap();
+
+        let res = solve_electrophoresis(&m, Some("Elute"), &Limits::default()).unwrap();
+        let sr = res.species_by_name("band").unwrap();
+        let m0 = sr.mass_history[0];
+        let m_end = *sr.mass_history.last().unwrap();
+        let balance = (m_end + sr.total_eluted - m0).abs() / m0;
+        assert!(m_end < 0.01 * m0, "is_3d={is_3d}: band should have exited cleanly, remaining {:.2}%", 100.0 * m_end / m0);
+        assert!(sr.peak_concentration < 0.02, "is_3d={is_3d}: no boundary pileup expected, peak={}", sr.peak_concentration);
+        assert!(balance < 5e-3, "is_3d={is_3d}: mass + eluted ({:.6e} + {:.6e}) != initial ({:.6e}), rel={balance:.3e}", m_end, sr.total_eluted, m0);
+
+        // Breakthrough peak should occur near t = (lx - x0) / v = 1250 s.
+        let (peak_frame, _) = sr.eluted_flux_history.iter().enumerate().fold((0, 0.0), |(bi, bv), (i, &v)| if v > bv { (i, v) } else { (bi, bv) });
+        let t_peak = res.times[peak_frame];
+        assert!((t_peak - 1250.0).abs() <= 150.0, "is_3d={is_3d}: breakthrough peak at t={t_peak} s, expected ~1250 s");
+    }
+}
+
+#[test]
+fn dna_ladder_3400s_with_outflow_elutes_fast_bands_without_pileup() {
+    // Same 60 × 8 × 4 mm 1% agarose channel as dna-ladder, extended to 3400 s with open outflow
+    // on the anode: 100 bp and 200 bp elute cleanly out of the channel while slower bands remain
+    // cleanly separated inside, and total mass + eluted mass is conserved for every band.
+    let (lx, ly, lz) = (0.060, 0.008, 0.004);
+    let gel = GelKind::Agarose { concentration_percent: 1.0 };
+    let mat = gel_material(gel, BufferPreset::Tae1x).unwrap();
+    let mut m = rect_channel_3d(lx, ly, lz, 60, 2, 1, mat);
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 30.0 }).unwrap();
+    m.add_boundary_condition("anode_out", BoundaryCondition::SpeciesOutflow { target: Target::Set("anode".into()), species: None }).unwrap();
+
+    let well = InitialConcentration::Gaussian { center: [0.008, 0.004, 0.002], sigma: [0.0008, 0.0, 0.0], amplitude: 1.0, background: 0.0 };
+    let species = LadderPreset::Dna100bp.species(gel, well, REFERENCE_TEMPERATURE).unwrap();
+    let ep = Electrophoresis {
+        species,
+        transient: Some(ElectrophoresisTransient { end_time: 3400.0, increment: 30.0, theta: 0.5, frames: 18 }),
+        electroosmotic: true,
+        joule_heating: true,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+    };
+    let mut step = Step::new("Run3400", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["cathode_v", "anode_v", "anode_out"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("Run3400"), &Limits::default()).unwrap();
+    let s100 = res.species_by_name("dna_100bp").unwrap();
+    let s1500 = res.species_by_name("dna_1500bp").unwrap();
+    // 100 bp should have fully exited by 3400 s without piling up on the anode.
+    assert!(s100.mass_history.last().unwrap() / s100.mass_history[0] < 0.05, "100 bp should have eluted by 3400 s");
+    assert!(s100.peak_concentration < 0.05, "100 bp piled up on anode: peak={}", s100.peak_concentration);
+    // 1500 bp should still be cleanly inside the gel.
+    assert!(s1500.mass_history.last().unwrap() / s1500.mass_history[0] > 0.95, "1500 bp should still be inside the gel");
+    for sp in &res.species {
+        let m0 = sp.mass_history[0];
+        let m_end = *sp.mass_history.last().unwrap();
+        let rel = (m_end + sp.total_eluted - m0).abs() / m0;
+        assert!(rel < 5e-3, "{} mass+eluted drift: rel={rel:.3e}", sp.name);
+    }
+}
+
+#[test]
+fn planck_henderson_liquid_junction_potential_matches_closed_form() {
+    // 1D 1:1 strong electrolyte (NaCl) spanning c_left = 10 mM to c_right = 50 mM with zero net
+    // current (cathode grounded at 0 V, anode insulated). Closed-form Planck–Henderson potential:
+    //   Δφ = (R T / F) * ((D_+ - D_-) / (D_+ + D_-)) * ln(c_left / c_right).
+    // Since D_Cl > D_Na, D_+ - D_- < 0 and ln(10/50) < 0, so Δφ > 0 at the high-concentration side.
+    let (lx, ly, lz) = (0.020, 0.004, 0.001);
+    let c_left = 10.0;
+    let c_right = 50.0;
+    let t = REFERENCE_TEMPERATURE;
+    let mut na = IonPreset::Sodium.species(GelKind::FreeSolution, InitialConcentration::Uniform { value: 30.0 }, t);
+    let mut cl = IonPreset::Chloride.species(GelKind::FreeSolution, InitialConcentration::Uniform { value: 30.0 }, t);
+    na.initial = InitialConcentration::Interface { axis: 0, position: 0.5 * lx, width: 0.002, left: c_left, right: c_right };
+    cl.initial = InitialConcentration::Interface { axis: 0, position: 0.5 * lx, width: 0.002, left: c_left, right: c_right };
+
+    let mat = Material { electric: Some(Electric::isotropic(0.1)), ..Material::default() };
+    let mut m = rect_channel_2d(lx, ly, lz, 80, 1, mat);
+    m.add_boundary_condition("ground", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("cl_l", BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "Cl".into(), value: c_left })
+        .unwrap();
+    m.add_boundary_condition("cl_r", BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "Cl".into(), value: c_right })
+        .unwrap();
+
+    let ep = Electrophoresis {
+        species: vec![cl.clone(), na.clone()],
+        transient: None,
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: t,
+        coupling: CouplingMode::Electroneutral { counter_ion: Some("Na".into()), diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 40, tolerance: 1e-8, relaxation: 0.8 },
+    };
+    let mut step = Step::new("PlanckHenderson", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["ground", "cl_l", "cl_r"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("PlanckHenderson"), &Limits::default()).unwrap();
+    let phi_right: f64 = res
+        .nodes
+        .iter()
+        .zip(&res.electric.potential)
+        .filter(|&(l, _)| (m.node(*l).unwrap().xyz[0] - lx).abs() < 1e-9)
+        .map(|(_, &p)| p)
+        .next()
+        .unwrap();
+
+    let expected = (GAS_CONSTANT * t / FARADAY) * ((na.diffusivity - cl.diffusivity) / (na.diffusivity + cl.diffusivity)) * (c_left / c_right).ln();
+    assert!(
+        (phi_right - expected).abs() / expected.abs() < 0.02,
+        "Planck–Henderson Δφ: got {:.4} mV, expected {:.4} mV",
+        phi_right * 1e3,
+        expected * 1e3
+    );
+}
+
+#[test]
+fn strong_electrolyte_itp_matches_kohlrausch_regulating_function() {
+    // Strong-ion anionic ITP in a 60 mm channel:
+    //   LE = Cl⁻ (c_L = 20 mM, |μ_L| = 7.91e-8), x > 12 mm
+    //   TE = slow strong anion (c_T0 = 20 mM, |μ_T| = 2.0e-8), x < 12 mm
+    //   Counter-ion = Na⁺ (μ_C = 5.19e-8), eliminated by exact electroneutrality
+    // Closed-form Kohlrausch adjusted TE concentration:
+    //   c_T_adj = c_L * (|μ_T| / |μ_L|) * ((|μ_L| + μ_C) / (|μ_T| + μ_C)).
+    let (lx, ly, lz) = (0.060, 0.004, 0.001);
+    let c_le = 20.0;
+    let c_te0 = 20.0;
+    let x_init = 0.012;
+    let t = REFERENCE_TEMPERATURE;
+
+    let mut cl = IonPreset::Chloride.species(GelKind::FreeSolution, InitialConcentration::Uniform { value: 0.0 }, t);
+    cl.initial = InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: 0.0, right: c_le };
+    let mu_te: f64 = -2.0e-8;
+    let d_te = mu_te.abs() * GAS_CONSTANT * t / FARADAY;
+    let te = Species {
+        name: "TE".into(),
+        valence: -1.0,
+        diffusivity: d_te,
+        mobility: MobilityLaw::Constant { mobility: mu_te },
+        initial: InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: c_te0, right: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+    let na = IonPreset::Sodium.species(GelKind::FreeSolution, InitialConcentration::Uniform { value: c_le }, t);
+
+    let mu_l = cl.mobility.evaluate(0.0).abs();
+    let mu_t = te.mobility.evaluate(0.0).abs();
+    let mu_c = na.mobility.evaluate(0.0).abs();
+    let krf_te = c_le * (mu_t / mu_l) * ((mu_l + mu_c) / (mu_t + mu_c));
+
+    let mat = Material { electric: Some(Electric::isotropic(0.1)), ..Material::default() };
+    let mut m = rect_channel_2d(lx, ly, lz, 120, 1, mat);
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 40.0 }).unwrap();
+    m.add_boundary_condition(
+        "te_cath",
+        BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "TE".into(), value: c_te0 },
+    )
+    .unwrap();
+    m.add_boundary_condition("cl_cath", BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "Cl".into(), value: 0.0 })
+        .unwrap();
+    m.add_boundary_condition("cl_an", BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "Cl".into(), value: c_le })
+        .unwrap();
+    m.add_boundary_condition("te_an", BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "TE".into(), value: 0.0 })
+        .unwrap();
+
+    let ep = Electrophoresis {
+        species: vec![cl, te, na],
+        transient: Some(ElectrophoresisTransient { end_time: 600.0, increment: 10.0, theta: 1.0, frames: 7 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: t,
+        coupling: CouplingMode::Electroneutral { counter_ion: Some("Na".into()), diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 25, tolerance: 1e-6, relaxation: 0.8 },
+    };
+    let mut step = Step::new("StrongITP", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["cathode_v", "anode_v", "te_cath", "cl_cath", "cl_an", "te_an"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("StrongITP"), &Limits::default()).unwrap();
+    assert!(res.picard_iterations > 0);
+    assert_eq!(res.potential_frames.len(), res.times.len());
+    assert_eq!(res.conductivity_frames.len(), res.times.len());
+
+    let cl_end = res.species_by_name("Cl").unwrap().concentration();
+    let te_end = res.species_by_name("TE").unwrap().concentration();
+    let mut xs_cl: Vec<(f64, f64, f64, f64)> = res
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|&(_, l)| m.node(*l).unwrap().xyz[1].abs() < 1e-9)
+        .map(|(i, l)| (m.node(*l).unwrap().xyz[0], cl_end[i], te_end[i], res.electric.electric_field[i][0].abs()))
+        .collect();
+    xs_cl.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let x_front = xs_cl.iter().find(|r| r.1 >= 0.5 * c_le).map(|r| r.0).unwrap();
+    assert!(x_front > x_init + 0.010, "ITP front did not advance enough: x_front = {:.1} mm", x_front * 1e3);
+    assert!(x_front < lx - 0.008, "ITP front exited domain: x_front = {:.1} mm", x_front * 1e3);
+
+    let plateau: Vec<&(f64, f64, f64, f64)> = xs_cl.iter().filter(|r| r.0 >= x_init + 0.004 && r.0 <= x_front - 0.004).collect();
+    assert!(!plateau.is_empty(), "adjusted TE plateau missing (x_front={:.1} mm)", x_front * 1e3);
+    let te_plateau: f64 = plateau.iter().map(|r| r.2).sum::<f64>() / plateau.len() as f64;
+    let e_te: f64 = plateau.iter().map(|r| r.3).sum::<f64>() / plateau.len() as f64;
+    let le_zone: Vec<&(f64, f64, f64, f64)> = xs_cl.iter().filter(|r| r.0 >= x_front + 0.005 && r.0 <= lx - 0.003).collect();
+    let e_le: f64 = le_zone.iter().map(|r| r.3).sum::<f64>() / le_zone.len() as f64;
+
+    assert!(
+        (te_plateau - krf_te).abs() / krf_te < 0.05,
+        "adjusted TE plateau {te_plateau:.3} mM vs Kohlrausch {krf_te:.3} mM (x_front={:.1} mm)",
+        x_front * 1e3
+    );
+    let expected_e_ratio = mu_l / mu_t;
+    let got_e_ratio = e_te / e_le;
+    assert!(
+        (got_e_ratio - expected_e_ratio).abs() / expected_e_ratio < 0.05,
+        "E_TE/E_LE = {got_e_ratio:.3} vs expected |μ_L|/|μ_T| = {expected_e_ratio:.3}"
+    );
+}
+
+#[test]
+fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
+    // 60 × 8 × 4 mm 1% agarose channel (same geometry as dna-ladder!), running classic
+    // weak-buffer anionic ITP (Tris⁺ pKa 8.06 counter-ion, Cl⁻ LE 20 mM, Glycinate⁻ pKa 9.78 TE
+    // 20 mM) with three initially wide, diffuse DNA bands (100 bp, 500 bp, 1500 bp) loaded in the
+    // TE/sample zone. As the ITP interface sweeps past them, the self-adjusting electric field
+    // jump and pH shift compress all three DNA bands tightly onto the moving boundary, amplifying
+    // their peak concentration and shrinking their spatial spread!
+    let (lx, ly, lz) = (0.060, 0.008, 0.004);
+    let gel = GelKind::Agarose { concentration_percent: 1.0 };
+    let t = REFERENCE_TEMPERATURE;
+    let x_init = 0.012;
+
+    let mut cl = IonPreset::Chloride.species(gel, InitialConcentration::Uniform { value: 0.0 }, t);
+    cl.initial = InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: 0.0, right: 20.0 };
+
+    let mut gly = IonPreset::Glycinate.species(gel, InitialConcentration::Uniform { value: 0.0 }, t);
+    gly.initial = InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: 20.0, right: 0.0 };
+
+    let mut tris = IonPreset::Tris.species(gel, InitialConcentration::Uniform { value: 40.0 }, t);
+    tris.initial = InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: 20.0, right: 40.0 };
+
+    let dna_well = InitialConcentration::Gaussian { center: [0.009, 0.004, 0.002], sigma: [0.0035, 0.0, 0.0], amplitude: 0.001, background: 0.0 };
+    let make_dna = |bp: f64| Species {
+        name: format!("dna_{}bp", bp as u32),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(bp, 1.0, t),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: dna_well.clone(),
+        acid_base: AcidBase::Strong,
+    };
+
+    let mat = gel_material(gel, BufferPreset::Tae1x).unwrap();
+    let mut m = rect_channel_3d(lx, ly, lz, 60, 1, 1, mat);
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 120.0 }).unwrap();
+    m.add_boundary_condition(
+        "gly_c",
+        BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "Glycinate".into(), value: 20.0 },
+    )
+    .unwrap();
+    m.add_boundary_condition(
+        "tris_c",
+        BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "Tris".into(), value: 20.0 },
+    )
+    .unwrap();
+    m.add_boundary_condition("cl_c", BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: "Cl".into(), value: 0.0 })
+        .unwrap();
+    m.add_boundary_condition("cl_a", BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "Cl".into(), value: 20.0 })
+        .unwrap();
+    m.add_boundary_condition("tris_a", BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "Tris".into(), value: 40.0 })
+        .unwrap();
+    m.add_boundary_condition(
+        "gly_a",
+        BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: "Glycinate".into(), value: 0.0 },
+    )
+    .unwrap();
+    m.add_boundary_condition("dna_exit", BoundaryCondition::SpeciesOutflow { target: Target::Set("anode".into()), species: None }).unwrap();
+
+    let ep = Electrophoresis {
+        species: vec![cl, gly, tris, make_dna(100.0), make_dna(500.0), make_dna(1500.0)],
+        transient: Some(ElectrophoresisTransient { end_time: 900.0, increment: 15.0, theta: 1.0, frames: 11 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: t,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 25, tolerance: 1e-6, relaxation: 0.8 },
+    };
+    let mut step = Step::new("DnaITP", Procedure::Electrophoresis(ep.clone()));
+    step.boundary_conditions = bset(&["cathode_v", "anode_v", "gly_c", "tris_c", "cl_c", "cl_a", "tris_a", "gly_a", "dna_exit"]);
+    m.add_step(step, None).unwrap();
+
+    let res1 = solve_electrophoresis(&m, Some("DnaITP"), &Limits::default()).unwrap();
+
+    // Check bit-for-bit thread determinism on a short 10-step coupled slice so the test stays fast.
+    let mut ep_short = ep;
+    ep_short.transient = Some(ElectrophoresisTransient { end_time: 150.0, increment: 15.0, theta: 1.0, frames: 4 });
+    let mut step_short = Step::new("DnaITP_Short", Procedure::Electrophoresis(ep_short));
+    step_short.boundary_conditions = bset(&["cathode_v", "anode_v", "gly_c", "tris_c", "cl_c", "cl_a", "tris_a", "gly_a", "dna_exit"]);
+    m.add_step(step_short, None).unwrap();
+    let det1 = fieldcraft_parallel::with_threads(1, || solve_electrophoresis(&m, Some("DnaITP_Short"), &Limits::default()).unwrap());
+    let det4 = fieldcraft_parallel::with_threads(4, || solve_electrophoresis(&m, Some("DnaITP_Short"), &Limits::default()).unwrap());
+    assert_eq!(det1, det4, "Tier 2 weak-buffer ITP must be bit-for-bit deterministic across thread counts");
+
+    assert_eq!(res1.ph_frames.len(), res1.times.len());
+    let ph_end = res1.ph_frames.last().unwrap();
+    let ph_min = ph_end.iter().copied().fold(f64::INFINITY, f64::min);
+    let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(ph_min < 8.25 && ph_max > 8.65, "expected Tris–HCl to Tris–Glycine pH jump, got [{ph_min:.2}, {ph_max:.2}]");
+
+    for name in ["dna_100bp", "dna_500bp", "dna_1500bp"] {
+        let sr = res1.species_by_name(name).unwrap();
+        let sigma0 = sr.spread_history[0][0];
+        let sigma_end = sr.spread_history.last().unwrap()[0];
+        let peak0 = sr.frames[0].iter().copied().fold(0.0f64, f64::max);
+        let peak_end = sr.peak_concentration;
+        let x_end = sr.centroid_history.last().unwrap()[0];
+        eprintln!(
+            "{name}: x_end={:.1} mm, sigma {:.2} -> {:.2} mm (compression {:.2}x), peak {:.4} -> {:.4} (gain {:.2}x)",
+            x_end * 1e3,
+            sigma0 * 1e3,
+            sigma_end * 1e3,
+            sigma0 / sigma_end,
+            peak0,
+            peak_end,
+            peak_end / peak0
+        );
+        assert!(sigma_end < 0.6 * sigma0, "{name} did not stack/compress: sigma {sigma0:.4} -> {sigma_end:.4}");
+        assert!(peak_end > 1.5 * peak0, "{name} did not amplify peak: {peak0:.5} -> {peak_end:.5}");
+        assert!(x_end > x_init + 0.005, "{name} did not advance with ITP front: x_end={:.1} mm", x_end * 1e3);
+    }
 }

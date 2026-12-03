@@ -723,6 +723,16 @@ pub const BOUNDARY_CONDITION: &[Field] = &[
                 ],
             ),
             variant(
+                "species_outflow",
+                "Species outflow (open)",
+                &[
+                    target("target", "Faces")
+                        .help("Outlet faces (2D: edges) where migrating species exit freely without accumulating (zero diffusive flux, convective exit).")
+                        .req(),
+                    text("species", "Species").help("Optional species name; leave empty to apply to all species."),
+                ],
+            ),
+            variant(
                 "perfect_conductor",
                 "Perfect conductor",
                 &[target("target", "Faces").help("A set of element faces: the tangential electric field vanishes on them (cavity steps).").req()],
@@ -1546,6 +1556,8 @@ const PROCEDURE: Field = variants(
                     .def("true"),
                 flag("joule_heating", "Compute Joule heating").help("Report volumetric Joule heating Q = J · E and total power.").def("true"),
                 num("temperature", "Temperature", D::Temperature).help("Buffer/gel operating temperature; defaults to 25 °C.").hint("25 °C"),
+                ELECTROPHORESIS_COUPLING,
+                ELECTROPHORESIS_NONLINEAR,
             ],
         ),
         variant(
@@ -1643,6 +1655,17 @@ const ELECTROPHORESIS_INITIAL: Field = variants(
                 positive("background", "Background", D::None).help("Concentration outside the well.").def("0"),
             ],
         ),
+        variant(
+            "interface",
+            "Step interface (LE/TE)",
+            &[
+                int("axis", "Axis (0=X, 1=Y, 2=Z)", 0, 2).help("Coordinate axis normal to the electrolyte interface.").req().def("0"),
+                num("position", "Interface position", D::Length).help("Coordinate along the axis where the step is centered.").req().def("12"),
+                positive("width", "Transition width", D::Length).help("Smooth tanh half-width of the initial interface.").req().def("1.5"),
+                positive("left", "Left concentration", D::None).help("Concentration on the lower-coordinate side.").req().def("0"),
+                positive("right", "Right concentration", D::None).help("Concentration on the higher-coordinate side.").req().def("20"),
+            ],
+        ),
     ],
 )
 .help("Initial concentration distribution of a species at t = 0.");
@@ -1708,12 +1731,77 @@ const ELECTROPHORESIS_MOBILITY: Field = variants(
 )
 .help("Electrophoretic mobility law μ(|E|) for the species.");
 
+const ELECTROPHORESIS_ACID_BASE: Field = variants(
+    "acid_base",
+    "Acid-base dissociation",
+    &[
+        variant("strong", "Strong (fully ionized)", &[]),
+        variant(
+            "weak_acid",
+            "Weak acid (HA ⇌ H⁺ + A⁻)",
+            &[range("pka", "pKa", D::None, -2.0, 16.0).help("Acid dissociation constant pKa (e.g. Glycinate 9.78, Acetate 4.76).").req().def("9.78")],
+        ),
+        variant(
+            "weak_base",
+            "Weak base (BH⁺ ⇌ H⁺ + B)",
+            &[range("pka", "pKa", D::None, -2.0, 16.0).help("Conjugate acid pKa (e.g. Tris 8.06).").req().def("8.06")],
+        ),
+    ],
+)
+.help("Acid-base dissociation law used in buffer-equilibrium coupling.");
+
+const ELECTROPHORESIS_COUPLING: Field = variants(
+    "coupling",
+    "Electrolyte coupling",
+    &[
+        variant("dilute", "Dilute (fixed conductivity)", &[]),
+        variant(
+            "electroneutral",
+            "Electroneutral (strong electrolytes)",
+            &[
+                text("counter_ion", "Counter-ion species").help("Optional species name solved algebraically from Σ z_i c_i = 0."),
+                flag("diffusion_potential", "Liquid-junction diffusion current")
+                    .help("Include -F Σ z_i D_i ∇c_i in the current conservation equation.")
+                    .def("true"),
+                flag("background_conductivity", "Add material conductivity")
+                    .help("Add the material's base conductivity to the ionic sum σ(c).")
+                    .def("false"),
+            ],
+        ),
+        variant(
+            "buffer_equilibrium",
+            "Weak-buffer pH equilibrium (ITP)",
+            &[
+                flag("diffusion_potential", "Liquid-junction diffusion current")
+                    .help("Include -F Σ z_i D_i ∇c_i in the current conservation equation.")
+                    .def("true"),
+                flag("background_conductivity", "Add material conductivity")
+                    .help("Add the material's base conductivity to the ionic sum σ(c).")
+                    .def("false"),
+            ],
+        ),
+    ],
+)
+.help("Tier 1 dilute (fixed E) or Tier 2 self-consistent coupled Nernst-Planck / weak-buffer pH equilibrium.");
+
+const ELECTROPHORESIS_NONLINEAR: Field = group(
+    "nonlinear",
+    "Nonlinear coupling",
+    &[
+        int("max_iterations", "Max Picard iterations", 1, 200).help("Maximum Picard fixed-point sweeps per time step.").def("25"),
+        positive("tolerance", "Relative tolerance", D::None).help("Relative potential & concentration convergence tolerance.").def("1e-5"),
+        range("relaxation", "Relaxation ω", D::None, 0.05, 1.0).help("Under-relaxation factor ω ∈ (0, 1] for Picard updates.").def("0.8"),
+    ],
+)
+.help("Picard iteration controls for coupled electroneutral and weak-buffer electrophoresis.");
+
 const ELECTROPHORESIS_SPECIES: &[Field] = &[
     text("name", "Name").help("Unique species name within the step.").req(),
     num("valence", "Valence z", D::None).help("Effective ionic valence (negative for anions/DNA, positive for cations).").def("-1"),
     positive("diffusivity", "Diffusivity D", D::Of(Quantity::Diffusivity)).help("Molecular diffusivity D in the medium.").req().def("1e-11"),
     ELECTROPHORESIS_MOBILITY.req().def(r#"{"type": "constant", "mobility": -3.7e-8}"#),
     ELECTROPHORESIS_INITIAL.req().def(r#"{"type": "gaussian", "center": [0, 0, 0], "sigma": [1, 0, 0], "amplitude": 1}"#),
+    ELECTROPHORESIS_ACID_BASE.def(r#"{"type": "strong"}"#),
 ];
 
 const ELECTROPHORESIS_TRANSIENT: Field = group(
@@ -3311,6 +3399,7 @@ pub const SAMPLE: &[Field] = &[choice(
         ("crank-arm", "Bicycle crank arm"),
         ("crank-mirror", "Mirrored crank arm"),
         ("dna-ladder", "DNA 100 bp ladder (agarose)"),
+        ("dna-itp", "DNA isotachophoresis stacking (agarose)"),
     ],
 )
 .help("The sample model to open.")
@@ -3627,6 +3716,8 @@ const CONTOUR_FIELDS: &[(&str, &str)] = &[
     ("current_density", "Current density"),
     ("joule_heating", "Joule heating"),
     ("concentration", "Species concentration"),
+    ("conductivity", "Ionic conductivity"),
+    ("ph", "pH"),
     ("none", "None"),
 ];
 /// The nodal fields, without "none": what a path plot or an XY series reads.
@@ -3638,6 +3729,7 @@ const NODAL_FIELDS: &[(&str, &str)] = match CONTOUR_FIELDS.split_last() {
 pub const CONTOUR: &[Field] = &[
     SOLVED,
     choice("field", "Field", CONTOUR_FIELDS).help("The result shown as colours.").req().def("\"von_mises\""),
+    text("species", "Species").help("Optional electrophoresis species name to contour individually; empty sums all species."),
     int("bands", "Bands", 2, 24).help("Number of colour bands.").def("12"),
     group(
         "range",

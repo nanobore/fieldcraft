@@ -39,7 +39,7 @@ fn pick(result: &StepResult, field: Field, p: &Value) -> Result<Pick> {
     }
     let frame = optional_index(p, "frame")?;
     let mode = optional_index(p, "mode")?;
-    let pick = Pick { frame, mode: mode.unwrap_or(1) };
+    let pick = Pick { frame, mode: mode.unwrap_or(1), species: None };
     let displacement = matches!(field, Field::Displacement | Field::DisplacementX | Field::DisplacementY | Field::DisplacementZ);
     match result.kind() {
         Kind::Frequency(_) | Kind::Buckling(_) => {
@@ -460,7 +460,7 @@ mod tests {
             assert!((value.as_f64().unwrap() - expected).abs() / expected < 0.10, "{point}: {value}, expected {expected}");
         }
         let result = s.result("Load").unwrap().clone();
-        let values = field_values(&s.model, &result, Field::StressXx, Pick { mode: 1, frame: None }).unwrap();
+        let values = field_values(&s.model, &result, Field::StressXx, Pick { mode: 1, frame: None, species: None }).unwrap();
         for (i, node) in result.nodes().iter().enumerate().step_by(11) {
             let p = s.model.node(*node).unwrap().xyz.map(|v| s.units().express(Quantity::Length, v).unwrap());
             let end = [p[0] + 1e-8, p[1], p[2]];
@@ -554,13 +554,13 @@ mod tests {
         let result = s.result("Bend").unwrap().clone();
         let definition = s.result_inputs["Bend"];
         let index = s.path_index.index(&s.model, &result, definition).unwrap();
-        let values = field_values(&s.model, &result, Field::StressXx, Pick { mode: 1, frame: None }).unwrap();
+        let values = field_values(&s.model, &result, Field::StressXx, Pick { mode: 1, frame: None, species: None }).unwrap();
         let stopped = fieldcraft_model::progress::scoped(Some(progress.clone()), || {
             index.sample(
                 &s.model,
                 &result,
                 Field::StressXx,
-                Pick { mode: 1, frame: None },
+                Pick { mode: 1, frame: None, species: None },
                 vec![[0.002, 0.0004, 0.0007], [0.008, 0.0004, 0.0007]],
                 101,
                 &values,
@@ -593,7 +593,7 @@ mod tests {
             let expected = Field::DisplacementZ.shown(&result, stored, s.units());
             assert!((reply["values"][0].as_f64().unwrap() - expected).abs() <= 1e-12 * expected.abs().max(1.0));
             let factor = 2.0 * crate::results::deformation_unit(&result, s.units());
-            let placed = s.path_plot.as_ref().unwrap().displayed_point(&s, 0, "Modes", Pick { mode: 2, frame: None }, factor).unwrap();
+            let placed = s.path_plot.as_ref().unwrap().displayed_point(&s, 0, "Modes", Pick { mode: 2, frame: None, species: None }, factor).unwrap();
             let expected = [0, 1, 2].map(|k| point[k] + factor * f.modes[1].shape[10][k]);
             assert!((0..3).all(|k| (placed[k] - expected[k]).abs() <= 1e-12 * expected[k].abs().max(1.0)));
         }
@@ -616,7 +616,7 @@ mod tests {
         let p = point.map(|v| s.units().express(Quantity::Length, v).unwrap());
         s.execute("results.path", &json!({"step":"Bend","field":"stress_xx","points":[p,[p[0]*0.99999,p[1],p[2]]],"samples":2})).unwrap();
         let path = s.path_plot.clone().unwrap();
-        let pick = Pick { mode: 1, frame: None };
+        let pick = Pick { mode: 1, frame: None, species: None };
         assert_eq!(path.displayed_point(&s, 0, "Bend", pick, 0.0), Some(point));
         let factor = 1.7;
         let actual = path.displayed_point(&s, 0, "Bend", pick, factor).unwrap();

@@ -138,7 +138,16 @@ pub fn plottable(r: &StepResult) -> Vec<Field> {
         Kind::Heat(_) => vec![Field::Temperature],
         Kind::Cavity(_) => Field::available(r).collect(),
         Kind::Electric(_) => Vec::new(),
-        Kind::Electrophoresis(_) => vec![Field::Concentration],
+        Kind::Electrophoresis(ep) => {
+            let mut fields = vec![Field::Concentration, Field::ElectricPotential];
+            if !ep.conductivity_frames.is_empty() {
+                fields.push(Field::Conductivity);
+            }
+            if !ep.ph_frames.is_empty() {
+                fields.push(Field::Ph);
+            }
+            fields
+        }
         Kind::Fluid(_) => Vec::new(),
     }
 }
@@ -218,7 +227,8 @@ fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Val
             Kind::Fluid(_) => return Err(y_error(format!("step `{step}` is a fluid step: its fields are per cell (solve.probe)"))),
         };
         let point = move |i: usize| -> Result<(f64, f64)> {
-            let pick = if frames { Pick { mode: 1, frame: Some(i) } } else { Pick { mode: i + 1, frame: None } };
+            let pick =
+                if frames { Pick { mode: 1, frame: Some(i), ..Pick::default() } } else { Pick { mode: i + 1, frame: None, ..Pick::default() } };
             Ok((x(i), value(pick)?))
         };
         return Ok(Series {

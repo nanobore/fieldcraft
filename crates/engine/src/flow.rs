@@ -1199,7 +1199,7 @@ pub(crate) mod tests {
         assert_eq!(cell_range(&p).map(|(lo, hi)| (lo.1, hi.1)), Some((1.0, 10.0)));
         assert!(cell_values(&r, Field::VonMises, f).is_err());
         assert_eq!(cell_range(&[f64::NAN]), None);
-        assert!(frame(&r, Pick { mode: 1, frame: Some(2) }).is_err());
+        assert!(frame(&r, Pick { mode: 1, frame: Some(2), species: None }).is_err());
         assert_eq!(frame(&r, Pick::default()).unwrap().time, 1.0);
     }
 

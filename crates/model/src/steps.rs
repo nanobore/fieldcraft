@@ -224,8 +224,8 @@ impl ElectrophoresisTransient {
     }
 }
 
-/// Settings of an electrophoresis step (Tier 1: ohmic electric field + multi-species dilute
-/// drift–diffusion with optional field-dependent gel mobility, electroosmosis, and Joule heating).
+/// Settings of an electrophoresis step (Tier 1 dilute drift–diffusion, Tier 2a electroneutral
+/// Nernst–Planck, or Tier 2b weak-acid/weak-base buffer-equilibrium isotachophoresis).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Electrophoresis {
@@ -243,6 +243,13 @@ pub struct Electrophoresis {
     /// Operating temperature in kelvin (default 298.15 K / 25 °C).
     #[serde(default = "default_electrophoresis_temperature")]
     pub temperature: f64,
+    /// Physics coupling mode: Tier 1 `dilute` (default), Tier 2 `electroneutral`, or Tier 2
+    /// `buffer_equilibrium` (dynamic pH + weak acid/base equilibria).
+    #[serde(default)]
+    pub coupling: crate::CouplingMode,
+    /// Nonlinear Picard settings used when `coupling` is not `dilute`.
+    #[serde(default)]
+    pub nonlinear: crate::ElectrophoresisNonlinear,
 }
 
 fn default_electrophoresis_temperature() -> f64 {
@@ -275,6 +282,15 @@ impl Electrophoresis {
             tr.validate()?;
         }
         positive("temperature", self.temperature)?;
+        self.nonlinear.validate()?;
+        if let crate::CouplingMode::Electroneutral { counter_ion: Some(name), .. } = &self.coupling {
+            let Some(sp) = self.species.iter().find(|s| &s.name == name) else {
+                return Err(Error::Invalid(format!("electroneutral counter_ion `{name}` is not in the step's species list")));
+            };
+            if sp.valence == 0.0 {
+                return Err(Error::Invalid(format!("electroneutral counter_ion `{name}` must have non-zero valence")));
+            }
+        }
         Ok(())
     }
 }

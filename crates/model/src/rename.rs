@@ -166,7 +166,8 @@ impl Model {
                     | B::Frictionless { target }
                     | B::Cylindrical { target, .. }
                     | B::ElectricPotential { target, .. }
-                    | B::Concentration { target, .. }) = b;
+                    | B::Concentration { target, .. }
+                    | B::SpeciesOutflow { target, .. }) = b;
                     swap_target(target, kind, from, to);
                 }
                 for l in self.loads.values_mut() {

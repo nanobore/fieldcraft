@@ -285,11 +285,30 @@ fn contour(s: &mut Session, p: &Value) -> Result<Value> {
         let pick = s.results_view.as_ref().filter(|v| v.step == step).map(|v| v.pick()).unwrap_or_default();
         crate::flow::wall::faces(s, f, pick)?;
     }
+    let species_param = p.get("species").is_some();
+    let species_idx = match opt::<String>(p, "species")? {
+        None => None,
+        Some(ref sp_name) if sp_name.is_empty() || sp_name.eq_ignore_ascii_case("all") => None,
+        Some(sp_name) => match s.latest_result(&step).map(|(r, _)| r.kind()) {
+            Some(Kind::Electrophoresis(ep)) => {
+                let idx = ep.species.iter().position(|sp| sp.name == sp_name).ok_or_else(|| {
+                    let names: Vec<&str> = ep.species.iter().map(|sp| sp.name.as_str()).collect();
+                    EngineError::Params(format!("unknown species `{sp_name}` in step `{step}` (one of {}, or \"all\")", names.join(", ")))
+                })?;
+                Some(idx)
+            }
+            _ => return Err(EngineError::Params(format!("`species` applies only to electrophoresis steps (`{step}` is not one)"))),
+        },
+    };
     let v = view_of(s, &step)?;
-    if v.contour != field {
+    let changed = v.contour != field || (species_param && v.species != species_idx);
+    if changed {
         (v.range_min, v.range_max) = (None, None);
     }
     v.contour = field;
+    if species_param {
+        v.species = species_idx;
+    }
     if let Some(b) = bands {
         v.bands = b;
     }

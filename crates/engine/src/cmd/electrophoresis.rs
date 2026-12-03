@@ -3,8 +3,8 @@
 //! ready-to-solve ladder separation step (`model.electrophoresis.ladder`).
 
 use fieldcraft_model::{
-    BufferPreset, Directional, Electrophoresis, ElectrophoresisTransient, GelKind, InitialConcentration, IonPreset, LadderPreset, Procedure,
-    REFERENCE_TEMPERATURE, Step, gel_material,
+    BufferPreset, CouplingMode, Directional, Electrophoresis, ElectrophoresisNonlinear, ElectrophoresisTransient, GelKind, InitialConcentration,
+    IonPreset, LadderPreset, Procedure, REFERENCE_TEMPERATURE, Step, gel_material,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +101,7 @@ fn list_buffers(_: &mut Session, _: &Value) -> Result<Value> {
                 "valence": z,
                 "mobility_m2_per_vs": mu,
                 "diffusivity_m2_per_s": sp.diffusivity,
+                "acid_base": sp.acid_base,
             })
         })
         .collect();
@@ -123,9 +124,11 @@ fn create_ladder_step(s: &mut Session, p: &Value) -> Result<Value> {
     let electroosmotic = opt::<bool>(p, "electroosmotic")?.unwrap_or(true);
     let joule_heating = opt::<bool>(p, "joule_heating")?.unwrap_or(true);
     let temperature = opt::<f64>(p, "temperature")?.unwrap_or(REFERENCE_TEMPERATURE);
+    let coupling: CouplingMode = opt(p, "coupling")?.unwrap_or_default();
+    let nonlinear: ElectrophoresisNonlinear = opt(p, "nonlinear")?.unwrap_or_default();
     let species = ladder.species(gel, well, temperature)?;
     let species_names: Vec<String> = species.iter().map(|sp| sp.name.clone()).collect();
-    let ep = Electrophoresis { species, transient, electroosmotic, joule_heating, temperature };
+    let ep = Electrophoresis { species, transient, electroosmotic, joule_heating, temperature, coupling, nonlinear };
     let mut step = Step::new(&name, Procedure::Electrophoresis(ep));
     if let Some(bcs) = opt::<Vec<String>>(p, "boundary_conditions")? {
         step.boundary_conditions = bcs.into_iter().collect();

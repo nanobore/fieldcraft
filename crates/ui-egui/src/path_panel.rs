@@ -38,7 +38,9 @@ fn fields(result: &StepResult) -> Vec<Field> {
 fn stored_frames(result: &StepResult, field: Field) -> usize {
     match result.kind() {
         Kind::Heat(h) if field != Field::HeatFlux => h.frames.len(),
-        Kind::Electrophoresis(ep) if field == Field::Concentration => ep.times.len(),
+        Kind::Electrophoresis(ep) if matches!(field, Field::Concentration | Field::ElectricPotential | Field::Conductivity | Field::Ph) => {
+            ep.times.len()
+        }
         Kind::Explicit(e) => e.frames.len(),
         // A frame keeps stress and contact only when the step saved them; results.path names one
         // that did not.
@@ -115,8 +117,11 @@ impl ModelApp {
             return;
         }
         let visible = shown.filter(|v| v.step == step);
-        let pick =
-            visible.map(|v| crate::results::pick(v, &result, crate::results::frame(v, &result, self.now))).unwrap_or(Pick { mode: 1, frame: None });
+        let pick = visible.map(|v| crate::results::pick(v, &result, crate::results::frame(v, &result, self.now))).unwrap_or(Pick {
+            mode: 1,
+            frame: None,
+            species: None,
+        });
         let mut editor = Editor::new(step.clone(), &result, visible.and_then(|v| v.contour), pick);
         if let Some(plot) = stored {
             editor.step = plot.step.clone();

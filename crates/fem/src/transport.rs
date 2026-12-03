@@ -177,6 +177,123 @@ impl<'a> TransportElement<'a> {
         Ok(out)
     }
 
+    /// Conduction stiffness K = ∫ ∇Nᵀ σ(x) ∇N dΩ for spatially varying isotropic nodal
+    /// conductivity `nodal_sigma` (S/m, length `self.nodes()`), interpolated via shape functions.
+    pub fn conduction_nodal(&self, nodal_sigma: &[f64]) -> Result<Matrix> {
+        let n = self.nodes();
+        if nodal_sigma.len() != n {
+            return Err(Error::Invalid(format!("{} conductivities for a {n}-node element", nodal_sigma.len())));
+        }
+        let mut m = Matrix::zeros(n);
+        for p in self.full.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let sigma: f64 = s.values().iter().zip(nodal_sigma).map(|(&ni, &si)| ni * si).sum();
+            if !(sigma > 0.0 && sigma.is_finite()) {
+                return Err(Error::Invalid(format!("interpolated conductivity must be positive and finite, got {sigma}")));
+            }
+            let w = g.det * p.weight * self.thickness * sigma;
+            let grads = g.gradients();
+            for (i, gi) in grads.iter().enumerate() {
+                for (j, gj) in grads.iter().enumerate() {
+                    m.add(i, j, w * (gi[0] * gj[0] + gi[1] * gj[1] + gi[2] * gj[2]));
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// Liquid-junction diffusion current RHS contribution for one species:
+    /// `f_a = −∫ (F D_i z_eff(x) ∇c_i(x)) · ∇N_a dΩ`, where `faraday_d = F * D_i`,
+    /// `nodal_z_eff` is the effective valence `z_i α_i(pH)` at each element node, and `nodal_c`
+    /// is the species concentration (mol/m³) at each element node.
+    pub fn diffusion_current_rhs(&self, faraday_d: f64, nodal_z_eff: &[f64], nodal_c: &[f64]) -> Result<Vec<f64>> {
+        let n = self.nodes();
+        if nodal_z_eff.len() != n || nodal_c.len() != n {
+            return Err(Error::Invalid(format!(
+                "expected {n} nodal values for diffusion current, got z={} and c={}",
+                nodal_z_eff.len(),
+                nodal_c.len()
+            )));
+        }
+        let mut rhs = vec![0.0; n];
+        for p in self.full.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let w = g.det * p.weight * self.thickness;
+            let z_eff: f64 = s.values().iter().zip(nodal_z_eff).map(|(&ni, &zi)| ni * zi).sum();
+            let grads = g.gradients();
+            let mut grad_c = [0.0; 3];
+            for (gi, &ci) in grads.iter().zip(nodal_c) {
+                grad_c[0] += gi[0] * ci;
+                grad_c[1] += gi[1] * ci;
+                grad_c[2] += gi[2] * ci;
+            }
+            let scale = -w * faraday_d * z_eff;
+            for (slot, gi) in rhs.iter_mut().zip(grads) {
+                *slot += scale * (grad_c[0] * gi[0] + grad_c[1] * gi[1] + grad_c[2] * gi[2]);
+            }
+        }
+        Ok(rhs)
+    }
+
+    /// Volume-averaged electric field **E** = −∇φ across the element (V/m).
+    pub fn mean_electric_field(&self, phi: &[f64]) -> Result<[f64; 3]> {
+        let n = self.nodes();
+        if phi.len() != n {
+            return Err(Error::Invalid(format!("{} potentials for a {n}-node element", phi.len())));
+        }
+        let mut e_sum = [0.0; 3];
+        let mut vol = 0.0;
+        for p in self.full.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let w = g.det * p.weight * self.thickness;
+            let mut e = [0.0; 3];
+            for (gi, &ph) in g.gradients().iter().zip(phi) {
+                e[0] -= gi[0] * ph;
+                e[1] -= gi[1] * ph;
+                e[2] -= gi[2] * ph;
+            }
+            vol += w;
+            for c in 0..3 {
+                e_sum[c] += w * e[c];
+            }
+        }
+        if !(vol > 0.0) {
+            return Err(Error::Degenerate("element has non-positive volume".into()));
+        }
+        Ok(e_sum.map(|v| v / vol))
+    }
+
+    /// Electric field E = −∇φ, current density J = σ(x) E, and Joule power density Q = J · E at
+    /// the element's integration points for spatially varying isotropic nodal conductivity.
+    pub fn field_and_current_nodal(&self, nodal_sigma: &[f64], phi: &[f64]) -> Result<Vec<ElectricPoint>> {
+        let n = self.nodes();
+        if phi.len() != n || nodal_sigma.len() != n {
+            return Err(Error::Invalid(format!("expected {n} nodal values, got {} conductivities and {} potentials", nodal_sigma.len(), phi.len())));
+        }
+        let mut out = Vec::new();
+        for p in self.full.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let w = g.det * p.weight * self.thickness;
+            let sigma: f64 = s.values().iter().zip(nodal_sigma).map(|(&ni, &si)| ni * si).sum();
+            let (mut grad, mut xyz) = ([0.0; 3], [0.0; 3]);
+            for ((gi, &ph), (&ni, xi)) in g.gradients().iter().zip(phi).zip(s.values().iter().zip(self.xyz)) {
+                for c in 0..3 {
+                    grad[c] += gi[c] * ph;
+                    xyz[c] += ni * xi[c];
+                }
+            }
+            let field = [-grad[0], -grad[1], -grad[2]];
+            let current_density = [sigma * field[0], sigma * field[1], sigma * field[2]];
+            let joule_heating = field[0] * current_density[0] + field[1] * current_density[1] + field[2] * current_density[2];
+            out.push(ElectricPoint { xyz, field, current_density, joule_heating, volume: w });
+        }
+        Ok(out)
+    }
+
     /// Electric field E = −∇φ, current density J = σ E, and Joule power density Q = J · E at the
     /// element's integration points for nodal potentials `phi`.
     pub fn field_and_current(&self, sigma: [f64; 3], phi: &[f64]) -> Result<Vec<ElectricPoint>> {
@@ -219,9 +336,29 @@ impl<'a> TransportElement<'a> {
     ///
     /// Returns `(M, A)`.
     pub fn advection_diffusion_supg(&self, diffusivity: f64, phi: &[f64], mobility: impl Fn(f64) -> f64) -> Result<(Matrix, Matrix)> {
+        self.advection_diffusion_supg_with_alpha(diffusivity, phi, None, mobility, 0.0)
+    }
+
+    /// SUPG-stabilized mass matrix `M` and advection–diffusion operator `A` with optional spatially
+    /// varying nodal ionization fraction `nodal_alpha` (for Tier 2 weak-acid/weak-base buffer
+    /// equilibria, where `v = (α(pH) μ(|E|) + μ_eof) E`). When `nodal_alpha` is `None` and
+    /// `eof == 0`, produces results bit-for-bit identical to [`Self::advection_diffusion_supg`].
+    pub fn advection_diffusion_supg_with_alpha(
+        &self,
+        diffusivity: f64,
+        phi: &[f64],
+        nodal_alpha: Option<&[f64]>,
+        mobility: impl Fn(f64) -> f64,
+        eof: f64,
+    ) -> Result<(Matrix, Matrix)> {
         let n = self.nodes();
         if phi.len() != n {
             return Err(Error::Invalid(format!("{} potentials for a {n}-node element", phi.len())));
+        }
+        if let Some(alpha) = nodal_alpha
+            && alpha.len() != n
+        {
+            return Err(Error::Invalid(format!("{} ionization fractions for a {n}-node element", alpha.len())));
         }
         if !(diffusivity > 0.0 && diffusivity.is_finite()) {
             return Err(Error::Invalid(format!("species diffusivity must be positive and finite, got {diffusivity}")));
@@ -255,10 +392,12 @@ impl<'a> TransportElement<'a> {
                 e[2] -= gi[2] * ph;
             }
             let e_mag = (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt();
-            let mu = mobility(e_mag);
-            if !mu.is_finite() {
-                return Err(Error::Invalid(format!("mobility law evaluated to non-finite value {mu}")));
+            let mu_base = mobility(e_mag);
+            if !mu_base.is_finite() {
+                return Err(Error::Invalid(format!("mobility law evaluated to non-finite value {mu_base}")));
             }
+            let alpha_q = if let Some(alpha) = nodal_alpha { n_vals.iter().zip(alpha).map(|(&ni, &ai)| ni * ai).sum() } else { 1.0 };
+            let mu = mu_base * alpha_q + eof;
             let v = [mu * e[0], mu * e[1], mu * e[2]];
             let v_mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             let tau = if v_mag > 0.0 {
@@ -332,6 +471,119 @@ pub fn edge_weights(xyz: &[[f64; 3]], thickness: f64) -> Result<Vec<f64>> {
 /// `quad8`), delegating to [`crate::heat::face_weights`].
 pub fn boundary_face_weights(xyz: &[[f64; 3]]) -> Result<Vec<f64>> {
     face_weights(xyz)
+}
+
+/// Upwinded open advective outflow boundary matrix `B_ab = ∫ max(v · n, 0) N_a N_b dA` and linear
+/// elution flux weights `w_a = ∫ max(v · n, 0) N_a dA` on a 3D element face (`tri3`, `tri6`,
+/// `quad4`, `quad8`), where `vel` holds the nodal drift velocity vector `[vx, vy, vz]` at each
+/// face node and `elem_centroid` orients the outward unit normal away from the parent element.
+pub fn outflow_face_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], elem_centroid: [f64; 3]) -> Result<(Matrix, Vec<f64>)> {
+    let n = xyz.len();
+    if vel.len() != n {
+        return Err(Error::Invalid(format!("outflow face has {n} nodes but {} velocities", vel.len())));
+    }
+    let mut mat = Matrix::zeros(n);
+    let mut flux_w = vec![0.0; n];
+    let mut collapsed = false;
+    fieldcraft_model::nodal::integrate_face(xyz, |nv, nda| {
+        let area = (nda[0] * nda[0] + nda[1] * nda[1] + nda[2] * nda[2]).sqrt();
+        if !(area > 0.0 && area.is_finite()) {
+            collapsed = true;
+            return;
+        }
+        let mut xq = [0.0; 3];
+        let mut vq = [0.0; 3];
+        for ((&ni, xi), vi) in nv.iter().zip(xyz).zip(vel) {
+            for c in 0..3 {
+                xq[c] += ni * xi[c];
+                vq[c] += ni * vi[c];
+            }
+        }
+        let mut normal = [nda[0] / area, nda[1] / area, nda[2] / area];
+        let out_dot = (xq[0] - elem_centroid[0]) * normal[0] + (xq[1] - elem_centroid[1]) * normal[1] + (xq[2] - elem_centroid[2]) * normal[2];
+        if out_dot < 0.0 {
+            normal = [-normal[0], -normal[1], -normal[2]];
+        }
+        let vn = (vq[0] * normal[0] + vq[1] * normal[1] + vq[2] * normal[2]).max(0.0);
+        if vn == 0.0 {
+            return;
+        }
+        let w = area * vn;
+        for (i, &a) in nv.iter().enumerate() {
+            if let Some(slot) = flux_w.get_mut(i) {
+                *slot += w * a;
+            }
+            for (j, &b) in nv.iter().enumerate() {
+                mat.add(i, j, w * a * b);
+            }
+        }
+    })
+    .map_err(|e| Error::Invalid(e.to_string()))?;
+    if collapsed {
+        return Err(Error::Degenerate("an outflow face is collapsed (zero area)".into()));
+    }
+    Ok((mat, flux_w))
+}
+
+/// Upwinded open advective outflow boundary matrix `B_ab = ∫ max(v · n, 0) N_a N_b t ds` and
+/// elution flux weights `w_a = ∫ max(v · n, 0) N_a t ds` on a 2D element edge (`Line2` or `Line3`)
+/// in the XY plane with out-of-plane `thickness` (metres), oriented away from `elem_centroid`.
+pub fn outflow_edge_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], thickness: f64, elem_centroid: [f64; 3]) -> Result<(Matrix, Vec<f64>)> {
+    let n = xyz.len();
+    if vel.len() != n {
+        return Err(Error::Invalid(format!("outflow edge has {n} nodes but {} velocities", vel.len())));
+    }
+    if !(thickness > 0.0 && thickness.is_finite()) {
+        return Err(Error::Invalid(format!("edge thickness must be positive and finite, got {thickness}")));
+    }
+    let (basis, n_pts) = match n {
+        2 => (Basis::Line2, 2),
+        3 => (Basis::Line3, 3),
+        k => return Err(Error::Invalid(format!("a 2D boundary edge has 2 or 3 nodes, got {k}"))),
+    };
+    let mut mat = Matrix::zeros(n);
+    let mut flux_w = vec![0.0; n];
+    for &(xi, weight) in gauss_legendre(n_pts) {
+        let s = basis.eval([xi, 0.0, 0.0]);
+        let mut tang = [0.0; 3];
+        for (d, x) in s.derivatives().iter().zip(xyz) {
+            tang[0] += d[0] * x[0];
+            tang[1] += d[0] * x[1];
+            tang[2] += d[0] * x[2];
+        }
+        let ds = libm::hypot(tang[0], tang[1]);
+        if !(ds > 0.0 && ds.is_finite()) {
+            return Err(Error::Degenerate("an outflow edge is collapsed (zero length)".into()));
+        }
+        let nv = s.values();
+        let mut xq = [0.0; 3];
+        let mut vq = [0.0; 3];
+        for ((&ni, xi_p), vi) in nv.iter().zip(xyz).zip(vel) {
+            for c in 0..3 {
+                xq[c] += ni * xi_p[c];
+                vq[c] += ni * vi[c];
+            }
+        }
+        let mut normal = [tang[1] / ds, -tang[0] / ds, 0.0];
+        let out_dot = (xq[0] - elem_centroid[0]) * normal[0] + (xq[1] - elem_centroid[1]) * normal[1];
+        if out_dot < 0.0 {
+            normal = [-normal[0], -normal[1], 0.0];
+        }
+        let vn = (vq[0] * normal[0] + vq[1] * normal[1]).max(0.0);
+        if vn == 0.0 {
+            continue;
+        }
+        let w = ds * weight * thickness * vn;
+        for (i, &a) in nv.iter().enumerate() {
+            if let Some(slot) = flux_w.get_mut(i) {
+                *slot += w * a;
+            }
+            for (j, &b) in nv.iter().enumerate() {
+                mat.add(i, j, w * a * b);
+            }
+        }
+    }
+    Ok((mat, flux_w))
 }
 
 #[cfg(test)]

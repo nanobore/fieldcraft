@@ -163,10 +163,18 @@ pub const SAMPLES: &[Sample] = &[
     Sample {
         name: "dna-ladder",
         label: "DNA 100 bp Ladder (Agarose)",
-        about: "A 60 mm 1% agarose gel channel in 1x TAE buffer at 30 V (5 V/cm): transient 7-band 100–1500 bp DNA ladder separation, ready to solve",
+        about: "A 60 mm 1% agarose gel channel in 1x TAE buffer at 30 V (5 V/cm): transient 7-band 100–1500 bp DNA ladder separation with open anode outflow, ready to solve",
         design: Some(AGAROSE_CHANNEL),
         prepare: None,
         script: |_| dna_ladder(),
+    },
+    Sample {
+        name: "dna-itp",
+        label: "DNA Isotachophoresis Stacking (Agarose)",
+        about: "A 60 mm 1% agarose channel running weak-buffer anionic ITP (Tris-HCl leading / Tris-Glycine trailing electrolytes at 120 V): stacks three diffuse DNA bands (100, 500, 1500 bp) onto the moving pH and conductivity boundary",
+        design: Some(AGAROSE_CHANNEL),
+        prepare: None,
+        script: |_| dna_itp(),
     },
 ];
 
@@ -700,9 +708,9 @@ pub const AGAROSE_CHANNEL: &str = r#"{"commands": [
     {"command": "solid.box", "params": {"corner": [0, 0, 0], "length": 60, "width": 8, "height": 4, "body_name": "AgaroseChannel"}}
 ]}"#;
 
-/// [`AGAROSE_CHANNEL`] (60 × 8 × 4 mm) in 1% agarose with 1× TAE buffer, 0 V cathode (`F1:-x`)
-/// and 30 V anode (`F1:+x`, 5 V/cm): a transient 7-band DNA 100 bp ladder electrophoresis step,
-/// meshed all-hex and ready to solve or remesh with any 3D mesher.
+/// [`AGAROSE_CHANNEL`] (60 × 8 × 4 mm) in 1% agarose with 1× TAE buffer, 0 V cathode (`F1:-x`),
+/// 30 V anode (`F1:+x`, 5 V/cm) and open advective species outflow at the anode: a transient
+/// 7-band DNA 100 bp ladder electrophoresis step, meshed all-hex and ready to solve or remesh.
 pub fn dna_ladder() -> Value {
     json!([
         {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
@@ -714,6 +722,7 @@ pub fn dna_ladder() -> Value {
         {"command": "model.section.create", "params": {"name": "GelSection", "set": "gel", "material": "Agarose1pct_TAE", "kind": {"type": "solid"}}},
         {"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}},
         {"command": "model.boundary_condition.create", "params": {"name": "anode_30V", "type": "electric_potential", "target": {"set": "anode"}, "value": 30.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "anode_out", "type": "species_outflow", "target": {"set": "anode"}}},
         {
             "command": "model.electrophoresis.ladder",
             "params": {
@@ -722,7 +731,93 @@ pub fn dna_ladder() -> Value {
                 "gel": {"type": "agarose", "concentration_percent": 1.0},
                 "well": {"type": "gaussian", "center": [8.0, 4.0, 2.0], "sigma": [0.8, 0.0, 0.0], "amplitude": 1.0},
                 "transient": {"end_time": 2400.0, "increment": 30.0, "theta": 0.5, "frames": 16},
-                "boundary_conditions": ["cathode_0V", "anode_30V"]
+                "boundary_conditions": ["cathode_0V", "anode_30V", "anode_out"]
+            }
+        }
+    ])
+}
+
+/// [`AGAROSE_CHANNEL`] (60 × 8 × 4 mm) in 1% agarose running discontinuous weak-buffer anionic
+/// isotachophoresis (20 mM Cl⁻ / 40 mM Tris⁺ leading electrolyte, 20 mM Glycinate⁻ / 20 mM Tris⁺
+/// trailing electrolyte, 120 V anode, open anode outflow): stacks three initially diffuse dsDNA
+/// bands (100 bp, 500 bp, 1500 bp; σ₀ = 3.5 mm) tightly onto the self-sharpening ITP interface.
+pub fn dna_itp() -> Value {
+    use fieldcraft_model::{DNA_FREE_MOBILITY, GelKind, InitialConcentration, IonPreset, REFERENCE_TEMPERATURE, dna_agarose_diffusivity};
+    let gel = GelKind::Agarose { concentration_percent: 1.0 };
+    let t = REFERENCE_TEMPERATURE;
+    let cl = IonPreset::Chloride.species(gel, InitialConcentration::Uniform { value: 0.0 }, t);
+    let gly = IonPreset::Glycinate.species(gel, InitialConcentration::Uniform { value: 0.0 }, t);
+    let tris = IonPreset::Tris.species(gel, InitialConcentration::Uniform { value: 0.0 }, t);
+    let dna = |bp: f64| {
+        json!({
+            "name": format!("dna_{}bp", bp as u32),
+            "valence": -1.0,
+            "diffusivity": {"value": dna_agarose_diffusivity(bp, 1.0, t), "unit": "m²/s"},
+            "mobility": {"type": "dna_agarose", "base_pairs": bp, "gel_percent": 1.0, "mu0": DNA_FREE_MOBILITY},
+            "initial": {"type": "gaussian", "center": [9.0, 4.0, 2.0], "sigma": [3.5, 0.0, 0.0], "amplitude": 0.001, "background": 0.0},
+            "acid_base": {"type": "strong"}
+        })
+    };
+    json!([
+        {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
+        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 1.25}},
+        {"command": "model.set.create", "params": {"name": "gel", "geometry": [{"body": "AgaroseChannel"}]}},
+        {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "F1:-x"}]}},
+        {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "F1:+x"}]}},
+        {"command": "model.material.gel", "params": {"name": "Agarose1pct_ITP", "buffer": "1x-TAE", "gel": {"type": "agarose", "concentration_percent": 1.0}}},
+        {"command": "model.section.create", "params": {"name": "GelSection", "set": "gel", "material": "Agarose1pct_ITP", "kind": {"type": "solid"}}},
+        {"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "anode_120V", "type": "electric_potential", "target": {"set": "anode"}, "value": 120.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "gly_cathode", "type": "concentration", "target": {"set": "cathode"}, "species": "Glycinate", "value": 20.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "tris_cathode", "type": "concentration", "target": {"set": "cathode"}, "species": "Tris", "value": 20.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "cl_cathode", "type": "concentration", "target": {"set": "cathode"}, "species": "Cl", "value": 0.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "cl_anode", "type": "concentration", "target": {"set": "anode"}, "species": "Cl", "value": 20.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "tris_anode", "type": "concentration", "target": {"set": "anode"}, "species": "Tris", "value": 40.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "gly_anode", "type": "concentration", "target": {"set": "anode"}, "species": "Glycinate", "value": 0.0}},
+        {"command": "model.boundary_condition.create", "params": {"name": "anode_out", "type": "species_outflow", "target": {"set": "anode"}}},
+        {
+            "command": "model.step.create",
+            "params": {
+                "name": "DNA_ITP_Stack",
+                "procedure": {
+                    "type": "electrophoresis",
+                    "species": [
+                        {
+                            "name": cl.name,
+                            "valence": cl.valence,
+                            "diffusivity": {"value": cl.diffusivity, "unit": "m²/s"},
+                            "mobility": cl.mobility,
+                            "initial": {"type": "interface", "axis": 0, "position": 12.0, "width": 1.2, "left": 0.0, "right": 20.0},
+                            "acid_base": cl.acid_base
+                        },
+                        {
+                            "name": gly.name,
+                            "valence": gly.valence,
+                            "diffusivity": {"value": gly.diffusivity, "unit": "m²/s"},
+                            "mobility": gly.mobility,
+                            "initial": {"type": "interface", "axis": 0, "position": 12.0, "width": 1.2, "left": 20.0, "right": 0.0},
+                            "acid_base": gly.acid_base
+                        },
+                        {
+                            "name": tris.name,
+                            "valence": tris.valence,
+                            "diffusivity": {"value": tris.diffusivity, "unit": "m²/s"},
+                            "mobility": tris.mobility,
+                            "initial": {"type": "interface", "axis": 0, "position": 12.0, "width": 1.2, "left": 20.0, "right": 40.0},
+                            "acid_base": tris.acid_base
+                        },
+                        dna(100.0),
+                        dna(500.0),
+                        dna(1500.0)
+                    ],
+                    "transient": {"end_time": 900.0, "increment": 15.0, "theta": 1.0, "frames": 16},
+                    "electroosmotic": false,
+                    "joule_heating": true,
+                    "temperature": 25.0,
+                    "coupling": {"type": "buffer_equilibrium", "diffusion_potential": true, "background_conductivity": false},
+                    "nonlinear": {"max_iterations": 25, "tolerance": 1e-5, "relaxation": 0.8}
+                },
+                "boundary_conditions": ["cathode_0V", "anode_120V", "gly_cathode", "tris_cathode", "cl_cathode", "cl_anode", "tris_anode", "gly_anode", "anode_out"]
             }
         }
     ])
@@ -794,6 +889,81 @@ mod tests {
         let rx_100 = remeshed["species"][0]["final_centroid"][0].as_f64().unwrap();
         let rx_1500 = remeshed["species"][6]["final_centroid"][0].as_f64().unwrap();
         assert!(rx_100 > 45.0 && rx_1500 > 20.0 && rx_100 - rx_1500 > 20.0, "rx_100={rx_100} mm, rx_1500={rx_1500} mm");
+    }
+
+    #[test]
+    fn the_dna_itp_sample_opens_and_stacks_on_short_run() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-itp"})).unwrap();
+        assert!(s.design.is_some(), "dna-itp should carry a real SolidCraft B-rep design");
+        assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Hex8));
+        // Shorten the transient horizon in the fast trunk-gate check; the full 900 s 3D run is
+        // covered by `the_dna_itp_sample_opens_and_stacks_dna_bands` below.
+        let mut step = s.model.step("DNA_ITP_Stack").unwrap().clone();
+        if let fieldcraft_model::Procedure::Electrophoresis(ep) = &mut step.procedure
+            && let Some(tr) = &mut ep.transient
+        {
+            tr.end_time = 180.0;
+            tr.increment = 30.0;
+            tr.frames = 4;
+        }
+        s.model.replace_step(step).unwrap();
+        let out = s.execute("solve.electrophoresis", &json!({"step": "DNA_ITP_Stack"})).unwrap();
+        let ph_range = out["ph_range"].as_array().unwrap();
+        let ph_min = ph_range[0].as_f64().unwrap();
+        let ph_max = ph_range[1].as_f64().unwrap();
+        assert!(ph_min < 8.25 && ph_max > 8.65, "expected Tris–HCl to Tris–Glycine pH jump, got [{ph_min:.2}, {ph_max:.2}]");
+        let species = out["species"].as_array().unwrap();
+        assert_eq!(species.len(), 6);
+        for sp in &species[3..] {
+            let name = sp["name"].as_str().unwrap();
+            let sigma0 = sp["initial_spread"][0].as_f64().unwrap();
+            let sigma1 = sp["final_spread"][0].as_f64().unwrap();
+            let peak1 = sp["peak_concentration"].as_f64().unwrap();
+            assert!(sigma1 < sigma0, "{name} did not begin compressing: sigma {sigma0:.2} -> {sigma1:.2} mm");
+            assert!(peak1 > 0.0012, "{name} peak did not rise: peak1={peak1:.5}");
+        }
+        // Individual species concentration, pH, and conductivity contours all work.
+        let r_sp = s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "concentration", "species": "dna_100bp"})).unwrap();
+        assert_eq!(r_sp["selected_species"], "dna_100bp");
+        s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "ph"})).unwrap();
+        s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "conductivity"})).unwrap();
+    }
+
+    #[test]
+    #[ignore = "heavy: cargo xtask test --heavy (CI heavy job)"]
+    fn the_dna_itp_sample_opens_and_stacks_dna_bands() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-itp"})).unwrap();
+        assert!(s.design.is_some(), "dna-itp should carry a real SolidCraft B-rep design");
+        assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Hex8));
+        let out = s.execute("solve.electrophoresis", &json!({"step": "DNA_ITP_Stack"})).unwrap();
+        let ph_range = out["ph_range"].as_array().unwrap();
+        let ph_min = ph_range[0].as_f64().unwrap();
+        let ph_max = ph_range[1].as_f64().unwrap();
+        assert!(ph_min < 8.25 && ph_max > 8.65, "expected Tris–HCl to Tris–Glycine pH jump, got [{ph_min:.2}, {ph_max:.2}]");
+        let species = out["species"].as_array().unwrap();
+        assert_eq!(species.len(), 6);
+        for sp in &species[3..] {
+            let name = sp["name"].as_str().unwrap();
+            let sigma0 = sp["initial_spread"][0].as_f64().unwrap();
+            let sigma1 = sp["final_spread"][0].as_f64().unwrap();
+            let peak1 = sp["peak_concentration"].as_f64().unwrap();
+            let x1 = sp["final_centroid"][0].as_f64().unwrap();
+            eprintln!(
+                "{name}: x_end={x1:.1} mm, sigma {sigma0:.2} -> {sigma1:.2} mm (compression {:.2}x), peak 0.0010 -> {peak1:.4} (gain {:.2}x)",
+                sigma0 / sigma1,
+                peak1 / 0.001
+            );
+            assert!(x1 > 14.0, "{name} did not advance with ITP front: x1={x1:.2} mm");
+            assert!(sigma1 < 0.55 * sigma0, "{name} did not compress: sigma {sigma0:.2} -> {sigma1:.2} mm");
+            assert!(peak1 > 2.5 * 0.001, "{name} peak did not amplify: peak1={peak1:.5}");
+        }
+        // Individual species concentration, pH, and conductivity contours all work.
+        let r_sp = s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "concentration", "species": "dna_100bp"})).unwrap();
+        assert_eq!(r_sp["selected_species"], "dna_100bp");
+        s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "ph"})).unwrap();
+        s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "conductivity"})).unwrap();
     }
 
     #[test]

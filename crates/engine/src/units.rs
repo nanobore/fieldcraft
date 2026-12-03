@@ -534,6 +534,7 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
             ("/total_power", Dim::Power),
             ("/species/*/initial_centroid", Dim::Length),
             ("/species/*/final_centroid", Dim::Length),
+            ("/species/*/initial_spread", Dim::Length),
             ("/species/*/final_spread", Dim::Length),
             ("/species/*/peak_position", Dim::Length),
         ],

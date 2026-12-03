@@ -534,6 +534,21 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
         heat_flows(ui, &fieldcraft_engine::results::heat_flows(h, &plot.units), &plot.units);
     } else if let Kind::Electrophoresis(ep) = plot.result.kind() {
         kit::divider(ui, "fc_results_electrophoresis");
+        if plot.view.contour == Some(Field::Concentration) && ep.species.len() > 1 {
+            let selected = plot.view.species.and_then(|i| ep.species.get(i)).map_or("All species", |sp| sp.name.as_str());
+            kit::row(ui, "Species", |ui| {
+                kit::bounded_dropdown_menu(ui, "fc_results_species", selected, ui.available_width(), |ui| {
+                    if ui.selectable_label(plot.view.species.is_none(), "All species").clicked() {
+                        run.push(("results.contour", json!({"field": "concentration", "species": "all"})));
+                    }
+                    for (idx, sp) in ep.species.iter().enumerate() {
+                        if ui.selectable_label(plot.view.species == Some(idx), &sp.name).clicked() {
+                            run.push(("results.contour", json!({"field": "concentration", "species": sp.name})));
+                        }
+                    }
+                })
+            });
+        }
         if let Some((k, at, n)) = plot.frame() {
             kit::row(ui, "Frame", |ui| {
                 let mut frame = k;
@@ -561,11 +576,30 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
             kit::StatusTone::Dim,
         );
         let frame_idx = plot.pick.frame.unwrap_or(ep.times.len().saturating_sub(1));
+        if let Some(ph_frame) = ep.ph_at_frame(frame_idx) {
+            let ph_min = ph_frame.iter().copied().fold(f64::INFINITY, f64::min);
+            let ph_max = ph_frame.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if ph_min.is_finite() && ph_max.is_finite() {
+                kit::status_line(ui, &format!("pH: {ph_min:.2} – {ph_max:.2}"), kit::StatusTone::Dim);
+            }
+        }
         let len_unit = unit_of(Quantity::Length, &plot.units);
         for sp in &ep.species {
             if let Some(c) = sp.centroid_history.get(frame_idx) {
                 let x = fieldcraft_engine::results::shown(Quantity::Length, c[0], &plot.units);
-                kit::status_line(ui, &format!("{}: x = {}", sp.name, with_unit(number(x), len_unit.as_deref())), kit::StatusTone::Dim);
+                let mut line = format!("{}: x = {}", sp.name, with_unit(number(x), len_unit.as_deref()));
+                if let Some(s) = sp.spread_history.get(frame_idx) {
+                    let sx = fieldcraft_engine::results::shown(Quantity::Length, s[0], &plot.units);
+                    line.push_str(&format!(", σ = {}", with_unit(number(sx), len_unit.as_deref())));
+                }
+                if sp.total_eluted > 0.0
+                    && let Some(&m0) = sp.mass_history.first()
+                    && m0 > 0.0
+                {
+                    let pct = (100.0 * sp.total_eluted / m0).clamp(0.0, 100.0);
+                    line.push_str(&format!(" ({pct:.0}% eluted)"));
+                }
+                kit::status_line(ui, &line, kit::StatusTone::Dim);
             }
         }
     } else if let Kind::Electric(e) = plot.result.kind() {
