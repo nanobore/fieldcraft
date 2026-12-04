@@ -13,12 +13,12 @@
 use std::collections::BTreeSet;
 
 use fieldcraft_model::{
-    AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Electric, Electrophoresis, ElectrophoresisNonlinear,
-    ElectrophoresisTransient, ElementKind, FARADAY, Formulation, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset, LadderPreset, Load,
-    Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target, dna_agarose_diffusivity,
-    gel_material,
+    AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Detector, DetectorKind, Electric, Electrophoresis,
+    ElectrophoresisNonlinear, ElectrophoresisTransient, ElementKind, FARADAY, Formulation, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset,
+    LadderPreset, Load, Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target,
+    ThermalCoupling, dna_agarose_diffusivity, gel_material,
 };
-use fieldcraft_solver::{Limits, solve_electric, solve_electrophoresis};
+use fieldcraft_solver::{Limits, preview_electrophoresis_initial, solve_electric, solve_electrophoresis};
 
 /// Build a structured 2D `Quad4` rectangular channel mesh on `[0, lx] × [0, ly]` (metres) with
 /// `nx × ny` elements and named boundary sets `cathode` (x = 0), `anode` (x = lx), `gel` (all
@@ -269,6 +269,8 @@ fn gaussian_band_drift_diffusion_matches_analytic_solution() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("DriftDiff", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -326,6 +328,8 @@ fn steady_state_advection_diffusion_matches_peclet_closed_form() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("SteadyAD", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v", "c_in", "c_out"]);
@@ -370,6 +374,8 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step_tae = Step::new("LadderTAE", Procedure::Electrophoresis(ep_tae));
     step_tae.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -408,6 +414,8 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step_tbe = Step::new("LadderTBE3D", Procedure::Electrophoresis(ep_tbe));
     step_tbe.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -443,6 +451,8 @@ fn page_dna_and_sds_page_protein_ladder_separation() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("SdsPage", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -484,6 +494,8 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("Det", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -502,6 +514,8 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut bad = Step::new("BadSteady", Procedure::Electrophoresis(ep_steady));
     bad.boundary_conditions = bset(&["cathode_v", "anode_v"]);
@@ -551,6 +565,8 @@ fn open_outflow_2d_and_3d_elutes_band_cleanly_without_pileup() {
             temperature: REFERENCE_TEMPERATURE,
             coupling: CouplingMode::Dilute,
             nonlinear: ElectrophoresisNonlinear::default(),
+            thermal_coupling: None,
+            detectors: Vec::new(),
         };
         let mut step = Step::new("Elute", Procedure::Electrophoresis(ep));
         step.boundary_conditions = bset(&["cathode_v", "anode_v", "exit_open"]);
@@ -595,6 +611,8 @@ fn dna_ladder_3400s_with_outflow_elutes_fast_bands_without_pileup() {
         temperature: REFERENCE_TEMPERATURE,
         coupling: CouplingMode::Dilute,
         nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("Run3400", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v", "anode_out"]);
@@ -647,6 +665,8 @@ fn planck_henderson_liquid_junction_potential_matches_closed_form() {
         temperature: t,
         coupling: CouplingMode::Electroneutral { counter_ion: Some("Na".into()), diffusion_potential: true, background_conductivity: false },
         nonlinear: ElectrophoresisNonlinear { max_iterations: 40, tolerance: 1e-8, relaxation: 0.8 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("PlanckHenderson", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["ground", "cl_l", "cl_r"]);
@@ -728,6 +748,8 @@ fn strong_electrolyte_itp_matches_kohlrausch_regulating_function() {
         temperature: t,
         coupling: CouplingMode::Electroneutral { counter_ion: Some("Na".into()), diffusion_potential: true, background_conductivity: false },
         nonlinear: ElectrophoresisNonlinear { max_iterations: 25, tolerance: 1e-6, relaxation: 0.8 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("StrongITP", Procedure::Electrophoresis(ep));
     step.boundary_conditions = bset(&["cathode_v", "anode_v", "te_cath", "cl_cath", "cl_an", "te_an"]);
@@ -840,6 +862,8 @@ fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
         temperature: t,
         coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
         nonlinear: ElectrophoresisNonlinear { max_iterations: 25, tolerance: 1e-6, relaxation: 0.8 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
     };
     let mut step = Step::new("DnaITP", Procedure::Electrophoresis(ep.clone()));
     step.boundary_conditions = bset(&["cathode_v", "anode_v", "gly_c", "tris_c", "cl_c", "cl_a", "tris_a", "gly_a", "dna_exit"]);
@@ -883,5 +907,311 @@ fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
         assert!(sigma_end < 0.6 * sigma0, "{name} did not stack/compress: sigma {sigma0:.4} -> {sigma_end:.4}");
         assert!(peak_end > 1.5 * peak0, "{name} did not amplify peak: {peak0:.5} -> {peak_end:.5}");
         assert!(x_end > x_init + 0.005, "{name} did not advance with ITP front: x_end={:.1} mm", x_end * 1e3);
+        assert!(sr.enrichment_factor > 4.0 && sr.compression_ratio > 2.2);
     }
+}
+
+#[test]
+fn resolution_plate_count_and_virtual_detector_electropherogram() {
+    let mat = gel_material(GelKind::Agarose { concentration_percent: 1.0 }, BufferPreset::Tae1x).unwrap();
+    let mut m = rect_channel_2d(0.060, 0.006, 0.003, 100, 1, mat);
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 30.0 }).unwrap();
+    m.add_boundary_condition("anode_out", BoundaryCondition::SpeciesOutflow { target: Target::Set("anode".into()), species: None }).unwrap();
+
+    let t = REFERENCE_TEMPERATURE;
+    let well = InitialConcentration::Gaussian { center: [0.008, 0.003, 0.0], sigma: [0.0008, 0.0, 0.0], amplitude: 1.0, background: 0.0 };
+    let make_dna = |bp: f64| Species {
+        name: format!("dna_{}bp", bp as u32),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(bp, 1.0, t),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: well.clone(),
+        acid_base: AcidBase::Strong,
+    };
+    let ep = Electrophoresis {
+        species: vec![make_dna(100.0), make_dna(500.0), make_dna(1500.0)],
+        transient: Some(ElectrophoresisTransient { end_time: 2400.0, increment: 15.0, theta: 0.5, frames: 25 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: t,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: vec![
+            Detector { name: "LIF_22mm".into(), kind: DetectorKind::Plane { axis: 0, position: 0.022, half_width: 0.0004 } },
+            Detector { name: "Spot_22mm".into(), kind: DetectorKind::Point { position: [0.022, 0.003, 0.0] } },
+        ],
+    };
+    let mut step = Step::new("DetRun", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["cathode_v", "anode_v", "anode_out"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("DetRun"), &Limits::default()).unwrap();
+    assert_eq!(res.resolutions.len(), 2);
+    let min_rs = res.min_resolution.unwrap();
+    assert!(min_rs > 1.5, "expected baseline spatial resolution > 1.5, got {min_rs:.2}");
+    for sp in &res.species {
+        assert!(sp.plate_count > 50.0, "{} plate count too low: {:.1}", sp.name, sp.plate_count);
+    }
+
+    let lif = res.detector_by_name("LIF_22mm").unwrap();
+    assert_eq!(lif.species.len(), 3);
+    let tr_100 = lif.species[0].retention_time.unwrap();
+    let tr_500 = lif.species[1].retention_time.unwrap();
+    let tr_1500 = lif.species[2].retention_time.unwrap();
+    assert!(tr_100 < tr_500 && tr_500 < tr_1500, "retention times out of order: {tr_100:.0}, {tr_500:.0}, {tr_1500:.0}");
+    assert_eq!(lif.temporal_resolutions.len(), 2);
+    for pair in &lif.temporal_resolutions {
+        assert!(pair.resolution > 0.6, "temporal resolution {}-{} = {:.2} < 0.6", pair.species_a, pair.species_b, pair.resolution);
+    }
+    assert!(
+        lif.temporal_resolutions[1].resolution > lif.temporal_resolutions[0].resolution,
+        "wider mobility gap (500–1500 bp) should resolve better than 100–500 bp: {:?}",
+        lif.temporal_resolutions
+    );
+    let spot = res.detector_by_name("Spot_22mm").unwrap();
+    assert!((spot.species[0].retention_time.unwrap() - tr_100).abs() < 30.0);
+}
+
+#[test]
+fn geometry_agnostic_distance_and_potential_ics_on_l_shaped_channel() {
+    let mut m = Model::default();
+    let mat = gel_material(GelKind::Agarose { concentration_percent: 1.0 }, BufferPreset::Tae1x).unwrap();
+    m.add_material("Gel", mat).unwrap();
+    let h = 0.002;
+    let mut grid = std::collections::BTreeMap::<(usize, usize), u32>::new();
+    let mut next_node = 1u32;
+    let is_in_l = |ix: usize, iy: usize| (ix < 14 && iy < 2) || (ix >= 12 && ix < 14 && iy < 14);
+    for iy in 0..14 {
+        for ix in 0..14 {
+            if !is_in_l(ix, iy) {
+                continue;
+            }
+            for (dx, dy) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                grid.entry((ix + dx, iy + dy)).or_insert_with(|| {
+                    let l = next_node;
+                    next_node += 1;
+                    m.set_node(l, [(ix + dx) as f64 * h, (iy + dy) as f64 * h, 0.0]).unwrap();
+                    l
+                });
+            }
+        }
+    }
+    let mut next_el = 1u32;
+    let mut all_el = Vec::new();
+    let mut cathode = Vec::new();
+    let mut anode = Vec::new();
+    for iy in 0..14 {
+        for ix in 0..14 {
+            if !is_in_l(ix, iy) {
+                continue;
+            }
+            let n0 = grid[&(ix, iy)];
+            let n1 = grid[&(ix + 1, iy)];
+            let n2 = grid[&(ix + 1, iy + 1)];
+            let n3 = grid[&(ix, iy + 1)];
+            m.set_element(next_el, ElementKind::Quad4, vec![n0, n1, n2, n3]).unwrap();
+            all_el.push(next_el);
+            next_el += 1;
+        }
+    }
+    for (&(ix, iy), &label) in &grid {
+        if ix == 0 && iy <= 2 {
+            cathode.push(label);
+        }
+        if iy == 14 && (12..=14).contains(&ix) {
+            anode.push(label);
+        }
+    }
+    m.add_set("gel", Set { elements: all_el, ..Set::default() }).unwrap();
+    m.add_set("cathode", Set { nodes: cathode, ..Set::default() }).unwrap();
+    m.add_set("anode", Set { nodes: anode, ..Set::default() }).unwrap();
+    m.add_section(
+        "GelSec",
+        Section {
+            set: "gel".into(),
+            material: "Gel".into(),
+            kind: SectionKind::PlaneStress { thickness: 0.002 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 40.0 }).unwrap();
+
+    let t = REFERENCE_TEMPERATURE;
+    let sp_dist = Species {
+        name: "band_dist".into(),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(200.0, 1.0, t),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: 200.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: InitialConcentration::DistanceBand { set: "cathode".into(), distance: 0.014, sigma: 0.002, amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+    let sp_pot = Species {
+        name: "band_pot".into(),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(200.0, 1.0, t),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: 200.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: InitialConcentration::PotentialBand { fraction: 0.30, sigma: 0.04, amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+    let ep = Electrophoresis {
+        species: vec![sp_dist, sp_pot],
+        transient: Some(ElectrophoresisTransient { end_time: 1200.0, increment: 30.0, theta: 0.5, frames: 9 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: t,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("BentRun", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["cathode_v", "anode_v"]);
+    m.add_step(step, None).unwrap();
+
+    let prev = preview_electrophoresis_initial(&m, Some("BentRun"), &Limits::default()).unwrap();
+    assert_eq!(prev.times, vec![0.0]);
+    let d0 = prev.species_by_name("band_dist").unwrap();
+    assert!((d0.centroid_history[0][0] - 0.014).abs() < 0.002, "distance plug started at x={:.1} mm", d0.centroid_history[0][0] * 1e3);
+    assert!(d0.peak_concentration > 0.9);
+
+    let res = solve_electrophoresis(&m, Some("BentRun"), &Limits::default()).unwrap();
+    for name in ["band_dist", "band_pot"] {
+        let sr = res.species_by_name(name).unwrap();
+        let c_end = sr.centroid_history.last().unwrap();
+        assert!(
+            c_end[0] > 0.023 && c_end[1] > 0.008,
+            "{name} did not turn the 90° bend: final centroid = ({:.1}, {:.1}) mm",
+            c_end[0] * 1e3,
+            c_end[1] * 1e3
+        );
+    }
+}
+
+#[test]
+fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
+    let (lx, ly, lz) = (0.040, 0.004, 0.006);
+    let mat = gel_material(GelKind::Agarose { concentration_percent: 1.0 }, BufferPreset::Tae1x).unwrap();
+    let sigma0 = mat.electric.unwrap().conductivity.axes()[0];
+    let k_th = mat.thermal.unwrap().conductivity.unwrap().axes()[0];
+    let mut m = rect_channel_3d(lx, ly, lz, 20, 1, 6, mat);
+
+    let wall_nodes: Vec<u32> = m.nodes().iter().filter(|(_, n)| n.xyz[2].abs() < 1e-9 || (n.xyz[2] - lz).abs() < 1e-9).map(|(&l, _)| l).collect();
+    m.add_set("cooling_walls", Set { nodes: wall_nodes, ..Set::default() }).unwrap();
+
+    let v_anode = 200.0;
+    let e_field = v_anode / lx;
+    let q_iso = sigma0 * e_field * e_field;
+    let dt_exact_iso = q_iso * lz * lz / (8.0 * k_th);
+
+    m.add_boundary_condition("cathode_v", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: v_anode }).unwrap();
+    m.add_boundary_condition(
+        "wall_temp",
+        BoundaryCondition::Temperature { target: Target::Set("cooling_walls".into()), value: REFERENCE_TEMPERATURE },
+    )
+    .unwrap();
+
+    let dummy_sp = Species {
+        name: "dna_500bp".into(),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(500.0, 1.0, REFERENCE_TEMPERATURE),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: InitialConcentration::Gaussian { center: [0.008, 0.002, 0.003], sigma: [0.0012, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+
+    let ep_parabolic = Electrophoresis {
+        species: vec![dummy_sp.clone()],
+        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 15, tolerance: 1e-6, relaxation: 1.0 },
+        thermal_coupling: Some(ThermalCoupling {
+            reference_temperature: REFERENCE_TEMPERATURE,
+            conductivity_temp_coeff: 0.0,
+            mobility_temp_coeff: 0.0,
+            initial_temperature: REFERENCE_TEMPERATURE,
+            transient_heat: false,
+        }),
+        detectors: Vec::new(),
+    };
+    let mut step_par = Step::new("Parabolic", Procedure::Electrophoresis(ep_parabolic));
+    step_par.boundary_conditions = bset(&["cathode_v", "anode_v", "wall_temp"]);
+    m.add_step(step_par, None).unwrap();
+    let res_par = solve_electrophoresis(&m, Some("Parabolic"), &Limits::default()).unwrap();
+    assert!(
+        (res_par.max_temperature_rise - dt_exact_iso).abs() / dt_exact_iso < 0.02,
+        "parabolic ΔT_max = {:.3} K vs exact Q H²/(8k) = {:.3} K",
+        res_par.max_temperature_rise,
+        dt_exact_iso
+    );
+
+    let ep_iso = Electrophoresis {
+        species: vec![dummy_sp],
+        transient: Some(ElectrophoresisTransient { end_time: 120.0, increment: 10.0, theta: 0.5, frames: 5 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step_iso = Step::new("Isothermal", Procedure::Electrophoresis(ep_iso.clone()));
+    step_iso.boundary_conditions = bset(&["cathode_v", "anode_v"]);
+    m.add_step(step_iso, None).unwrap();
+    let res_iso = solve_electrophoresis(&m, Some("Isothermal"), &Limits::default()).unwrap();
+
+    let mut ep_th = ep_iso;
+    ep_th.thermal_coupling = Some(ThermalCoupling { transient_heat: false, ..ThermalCoupling::default() });
+    let mut step_th = Step::new("ThermalCoupled", Procedure::Electrophoresis(ep_th));
+    step_th.boundary_conditions = bset(&["cathode_v", "anode_v", "wall_temp"]);
+    m.add_step(step_th, None).unwrap();
+    let res_th1 = fieldcraft_parallel::with_threads(1, || solve_electrophoresis(&m, Some("ThermalCoupled"), &Limits::default()).unwrap());
+    let res_th4 = fieldcraft_parallel::with_threads(4, || solve_electrophoresis(&m, Some("ThermalCoupled"), &Limits::default()).unwrap());
+    assert_eq!(res_th1, res_th4, "Tier 2c coupled Joule heating must be bit-for-bit thread deterministic");
+
+    assert!(
+        res_th1.max_temperature_rise > dt_exact_iso * 1.1,
+        "Walden σ(T) positive feedback should raise ΔT_max ({:.2} K) above constant-σ ({:.2} K)",
+        res_th1.max_temperature_rise,
+        dt_exact_iso
+    );
+    assert!(
+        res_th1.electric.total_power > res_iso.electric.total_power * 1.1,
+        "Walden σ(T) feedback should raise Joule power ({:.3} W > {:.3} W)",
+        res_th1.electric.total_power,
+        res_iso.electric.total_power
+    );
+    let sp_iso = &res_iso.species[0];
+    let sp_th = &res_th1.species[0];
+    let x_iso = sp_iso.centroid_history.last().unwrap()[0];
+    let x_th = sp_th.centroid_history.last().unwrap()[0];
+    let sig_iso = sp_iso.spread_history.last().unwrap()[0];
+    let sig_th = sp_th.spread_history.last().unwrap()[0];
+    eprintln!(
+        "Joule heating: ΔT_max={:.2} K (iso exact {:.2} K), power {:.2} -> {:.2} W, centroid {:.1} -> {:.1} mm, σ_x {:.2} -> {:.2} mm",
+        res_th1.max_temperature_rise,
+        dt_exact_iso,
+        res_iso.electric.total_power,
+        res_th1.electric.total_power,
+        x_iso * 1e3,
+        x_th * 1e3,
+        sig_iso * 1e3,
+        sig_th * 1e3
+    );
+    assert!(x_th > x_iso + 0.002, "warmer gel should migrate DNA faster: x_th={:.1} mm vs x_iso={:.1} mm", x_th * 1e3, x_iso * 1e3);
+    assert!(
+        sig_th > sig_iso * 1.15,
+        "parabolic thermal gradient should broaden band via bowing: σ_th={:.2} mm vs σ_iso={:.2} mm",
+        sig_th * 1e3,
+        sig_iso * 1e3
+    );
 }

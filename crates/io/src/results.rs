@@ -498,15 +498,25 @@ fn check_ref(r: SolvedRef<'_>) -> std::result::Result<(), String> {
                     lengths(nodes, &[("a concentration frame", f.len(), false)])?;
                 }
             }
-            for (what, series) in
-                [("potential frames", &ep.potential_frames), ("conductivity frames", &ep.conductivity_frames), ("pH frames", &ep.ph_frames)]
-            {
+            for (what, series) in [
+                ("potential frames", &ep.potential_frames),
+                ("conductivity frames", &ep.conductivity_frames),
+                ("pH frames", &ep.ph_frames),
+                ("temperature frames", &ep.temperature_frames),
+            ] {
                 if !series.is_empty() {
                     if series.len() != frames {
                         return Err(format!("electrophoresis result has {} {what} for {frames} times", series.len()));
                     }
                     for f in series {
                         lengths(nodes, &[(what, f.len(), false)])?;
+                    }
+                }
+            }
+            for det in &ep.detectors {
+                for sp in &det.species {
+                    if sp.signal.len() != frames {
+                        return Err(format!("detector `{}` species `{}` has {} samples for {frames} times", det.name, sp.name, sp.signal.len()));
                     }
                 }
             }

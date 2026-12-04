@@ -576,6 +576,17 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
             kit::StatusTone::Dim,
         );
         let frame_idx = plot.pick.frame.unwrap_or(ep.times.len().saturating_sub(1));
+        if let Some(min_rs) = ep.min_resolution {
+            kit::status_line(ui, &format!("Min resolution R_s: {min_rs:.2}"), kit::StatusTone::Dim);
+        }
+        if !ep.temperature_frames.is_empty() {
+            let dt_shown = fieldcraft_engine::results::shown(Quantity::TemperatureDifference, ep.max_temperature_rise, &plot.units);
+            kit::status_line(
+                ui,
+                &format!("Max Joule ΔT: {}", with_unit(number(dt_shown), unit_of(Quantity::TemperatureDifference, &plot.units).as_deref())),
+                kit::StatusTone::Dim,
+            );
+        }
         if let Some(ph_frame) = ep.ph_at_frame(frame_idx) {
             let ph_min = ph_frame.iter().copied().fold(f64::INFINITY, f64::min);
             let ph_max = ph_frame.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -592,6 +603,9 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
                     let sx = fieldcraft_engine::results::shown(Quantity::Length, s[0], &plot.units);
                     line.push_str(&format!(", σ = {}", with_unit(number(sx), len_unit.as_deref())));
                 }
+                if sp.enrichment_factor > 1.25 {
+                    line.push_str(&format!(" ({:.1}× peak)", sp.enrichment_factor));
+                }
                 if sp.total_eluted > 0.0
                     && let Some(&m0) = sp.mass_history.first()
                     && m0 > 0.0
@@ -601,6 +615,22 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
                 }
                 kit::status_line(ui, &line, kit::StatusTone::Dim);
             }
+        }
+        let time_unit = unit_of(Quantity::Time, &plot.units);
+        for det in &ep.detectors {
+            let mut summary = format!("Detector {}:", det.name);
+            for tr in &det.temporal_resolutions {
+                summary.push_str(&format!(" R_s({}/{})={:.2}", tr.species_a, tr.species_b, tr.resolution));
+            }
+            if det.temporal_resolutions.is_empty() {
+                for sp in &det.species {
+                    if let Some(rt) = sp.retention_time {
+                        let rt_shown = fieldcraft_engine::results::shown(Quantity::Time, rt, &plot.units);
+                        summary.push_str(&format!(" {}={}", sp.name, with_unit(number(rt_shown), time_unit.as_deref())));
+                    }
+                }
+            }
+            kit::status_line(ui, &summary, kit::StatusTone::Dim);
         }
     } else if let Kind::Electric(e) = plot.result.kind() {
         kit::divider(ui, "fc_results_electric");

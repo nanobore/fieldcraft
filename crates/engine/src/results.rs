@@ -486,6 +486,9 @@ impl Field {
                 if !ep.ph_frames.is_empty() {
                     fields.push(Field::Ph);
                 }
+                if !ep.temperature_frames.is_empty() {
+                    fields.push(Field::Temperature);
+                }
                 return fields.into_iter();
             }
         };
@@ -805,6 +808,13 @@ pub fn field_values(model: &Model, r: &StepResult, field: Field, pick: Pick) -> 
         Field::Temperature => match r.kind() {
             Kind::Heat(h) => Ok(heat_frame(h, pick)?.1.to_vec()),
             Kind::Static(StaticResult { temperature: Some(t), .. }) => Ok(t.clone()),
+            Kind::Electrophoresis(ep) if !ep.temperature_frames.is_empty() => {
+                let last = ep.times.len().saturating_sub(1);
+                let k = pick.frame.unwrap_or(last);
+                ep.temperature_at_frame(k)
+                    .map(|f| f.to_vec())
+                    .ok_or_else(|| EngineError::Params(format!("step `{}` has frames 0 to {last}; there is no frame {k}", ep.step)))
+            }
             _ => Err(unavailable()),
         },
         Field::HeatFlux => match r.kind() {

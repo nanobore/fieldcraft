@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::electrophoresis::{InitialConcentration, MAX_SPECIES, REFERENCE_TEMPERATURE, Species};
+use crate::electrophoresis::{MAX_SPECIES, REFERENCE_TEMPERATURE, Species};
 use crate::fluid_zones::curve_value;
 use crate::{Error, Friction, Model, Result, check_name, context, finite, positive, require};
 
@@ -247,9 +247,17 @@ pub struct Electrophoresis {
     /// `buffer_equilibrium` (dynamic pH + weak acid/base equilibria).
     #[serde(default)]
     pub coupling: crate::CouplingMode,
-    /// Nonlinear Picard settings used when `coupling` is not `dilute`.
+    /// Nonlinear Picard settings used when `coupling` is not `dilute` or `thermal_coupling` is set.
     #[serde(default)]
     pub nonlinear: crate::ElectrophoresisNonlinear,
+    /// Optional electro-thermal Joule heating coupling (Tier 2c: `Q = J · E` feeds 2D/3D heat
+    /// transfer and temperature feeds back into conductivity, mobility, and diffusivity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_coupling: Option<crate::ThermalCoupling>,
+    /// Virtual detectors (LIF/UV point spots, cross-section planes, or boundary sets) recording
+    /// time-resolved electropherogram traces and temporal band resolution `R_s`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detectors: Vec<crate::Detector>,
 }
 
 fn default_electrophoresis_temperature() -> f64 {
@@ -258,10 +266,10 @@ fn default_electrophoresis_temperature() -> f64 {
 
 impl Electrophoresis {
     pub fn sets(&self) -> impl Iterator<Item = &str> {
-        self.species.iter().filter_map(|s| match &s.initial {
-            InitialConcentration::Set { set, .. } => Some(set.as_str()),
+        self.species.iter().filter_map(|s| s.initial.set_name()).chain(self.detectors.iter().filter_map(|d| match &d.kind {
+            crate::DetectorKind::Set { set } => Some(set.as_str()),
             _ => None,
-        })
+        }))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -283,6 +291,23 @@ impl Electrophoresis {
         }
         positive("temperature", self.temperature)?;
         self.nonlinear.validate()?;
+        if let Some(tc) = &self.thermal_coupling {
+            tc.validate()?;
+        }
+        if self.detectors.len() > crate::MAX_DETECTORS {
+            return Err(Error::Invalid(format!(
+                "an electrophoresis step takes at most {} detectors, got {}",
+                crate::MAX_DETECTORS,
+                self.detectors.len()
+            )));
+        }
+        let mut det_names = BTreeSet::new();
+        for det in &self.detectors {
+            det.validate()?;
+            if !det_names.insert(det.name.as_str()) {
+                return Err(Error::Invalid(format!("duplicate detector `{}` in electrophoresis step", det.name)));
+            }
+        }
         if let crate::CouplingMode::Electroneutral { counter_ion: Some(name), .. } = &self.coupling {
             let Some(sp) = self.species.iter().find(|s| &s.name == name) else {
                 return Err(Error::Invalid(format!("electroneutral counter_ion `{name}` is not in the step's species list")));
@@ -1391,7 +1416,12 @@ impl Procedure {
 
     /// Whether the procedure solves for temperatures.
     pub fn is_thermal(&self) -> bool {
-        matches!(self, Procedure::HeatTransfer { .. } | Procedure::CoupledTemperatureDisplacement {})
+        matches!(
+            self,
+            Procedure::HeatTransfer { .. }
+                | Procedure::CoupledTemperatureDisplacement {}
+                | Procedure::Electrophoresis(Electrophoresis { thermal_coupling: Some(_), .. })
+        )
     }
 
     /// Whether the procedure is transient dynamics (it needs mass; a free body is legitimate).

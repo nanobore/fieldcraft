@@ -82,6 +82,64 @@ iteration, reproducing discontinuous Laemmli and weak-buffer ITP pH jumps, elect
 amplification, and peak-mode stacking of diffuse DNA bands. Step interfaces are initialized with
 `initial: {"type": "interface", "axis": 0, "position": ..., "width": ..., "left": ..., "right": ...}`.
 
+### 3. Coupled Joule heating (`thermal_coupling`, Tier 2c)
+
+Setting `thermal_coupling` on an `electrophoresis` step couples ohmic Joule dissipation
+$Q = \sigma(\mathbf{c}, T)\,|\nabla\phi|^2$ into heat conduction
+(Knox & McCormack 1994; Erickson et al. 2003; Tang et al. 2004):
+
+$$-\nabla \cdot (k \nabla T) = \sigma(\mathbf{c}, T)\,|\nabla\phi|^2 \quad \text{(quasi-steady, default)}$$
+
+with Walden temperature feedback on buffer conductivity, ionic mobility and diffusivity:
+
+$$\sigma(T) = \sigma(T_{\mathrm{ref}})\bigl[1 + \alpha_T (T - T_{\mathrm{ref}})\bigr], \qquad \mu_i(T) = \mu_i(T_{\mathrm{ref}})\bigl[1 + \alpha_T (T - T_{\mathrm{ref}})\bigr], \qquad D_i(T) = D_i(T_{\mathrm{ref}})\frac{T}{T_{\mathrm{ref}}}\bigl[1 + \alpha_T (T - T_{\mathrm{ref}})\bigr]$$
+
+where $\alpha_T \approx 0.02\,\mathrm{K}^{-1}$ (aqueous viscosity temperature coefficient,
+`conductivity_temp_coeff` / `mobility_temp_coeff`, clamped safely above $0.1$). Standard thermal boundary conditions (`temperature`)
+and loads (`convection`, `surface_flux`, `heat_source`) may be added directly to the
+electrophoresis step; the solver reports `temperature_range`, `max_temperature_rise`, nodal
+`Field::Temperature` contours/probes, and reproduces parabolic center-to-wall temperature
+gradients and thermal band bowing ("smiling").
+
+## Geometry-agnostic sample placement and pre-solve preview
+
+In addition to coordinate-based `gaussian`, `box`, `interface`, `set`, and `uniform` initial
+concentrations, FieldCraft provides four geometry-independent initializations that adapt
+automatically to curved, bent, or freshly imported CAD channels:
+
+- `distance_band` and `distance_interface`: evaluate exact mesh-geodesic Dijkstra distance
+  $s(\mathbf{x})$ from any boundary set (e.g. `cathode`), placing a Gaussian band at geodesic
+  `distance` (width `sigma`) or a smooth `tanh` step interface at `distance` (half-width
+  `width`) along curved channels without editing coordinates.
+- `potential_band` and `potential_interface`: solve the steady electric potential $\phi$ first
+  and place bands or interfaces along normalized equipotentials
+  $\tilde{\phi} = (\phi - \phi_{\min})/(\phi_{\max} - \phi_{\min}) \in [0, 1]$ (`fraction`,
+  `width`), conformal to streamlines and corners.
+- `model.electrophoresis.preview`: evaluates $t = 0$ species concentrations (including geodesic
+  and equipotential ICs), initial $\phi$, and Tier 2 $\mathrm{pH}$ / conductivity / temperature
+  instantly on the current mesh without running time steps, displaying the setup contour in the
+  viewport alongside BC/load glyphs (`electric_potential`, `concentration`, `species_outflow`,
+  `current_density`, `species_flux`).
+
+## Separation metrics, virtual detectors, assay templates and batch sweeps
+
+- **Separation metrics:** `solve.electrophoresis` computes per-species `initial_peak_concentration`,
+  `enrichment_factor`, `compression_ratio` ($\sigma_0 / \sigma_1$), theoretical plate count
+  $N = (\Delta x / \sigma_1)^2$, all adjacent pairwise spatial resolutions
+  $R_s = |\bar{x}_a - \bar{x}_b| / (2(\sigma_a + \sigma_b))$, and the bottleneck `min_resolution`.
+- **Virtual detectors (electropherograms):** adding `detectors` (`point`, `set`, or `plane`) to an
+  electrophoresis step records time-series $c_i(t)$ at each detector and computes peak retention
+  time $t_R$, peak height, temporal spread $\sigma_t$, integrated peak area, and pairwise temporal
+  resolution $R_{s,t} = |t_{R,a} - t_{R,b}| / (2(\sigma_{t,a} + \sigma_{t,b}))$.
+- **Reusable assay templates:** `model.electrophoresis.assay.export` extracts a geometry-free
+  `AssayTemplate` JSON (buffer, gel, species, coupling, thermal coupling, detectors, voltage, and
+  cathode/anode reservoir BCs) from a step; `model.electrophoresis.assay.apply` stamps that exact
+  assay onto any new geometry with named `gel`, `cathode`, and `anode` sets.
+- **Batch parameter and geometry sweeps:** `solve.sweep` (and `fieldcraft-cli sweep <spec.json>
+  [--out FILE.csv]`) sweeps a Cartesian grid or explicit list of geometries, voltages, gel
+  percentages, temperatures, end times, and arbitrary BC values, emitting deterministic JSON and
+  RFC-4180 CSV trend tables.
+
 ## Numerical method
 
 - **Electric conduction** uses standard continuous Galerkin finite elements (2D `tri3`, `tri6`,
@@ -120,29 +178,33 @@ Run `model.electrophoresis.buffers` to inspect all built-in presets:
 - **Standard ladders:** `dna-100bp` (100–1500 bp), `dna-1kb` (250–10000 bp),
   `protein-sds-page` (15–130 kDa).
 - **Built-in CAD-backed samples:**
-  - `dna-ladder`: 60 × 8 × 4 mm 1% agarose channel (`AgaroseChannel`), 1× TAE at 30 V with
+  - `dna-ladder`: 60 × 8 × 4 mm 1% agarose channel (`AgaroseChannel`), structured all-hex mesh
+    seeded to 0.5 mm along the electrophoresis axis (120 × 4 × 2 = 960 hex8), 1× TAE at 30 V with
     open anode outflow (`anode_out`) so lengthening `end_time` (e.g. to 3400 s) elutes fast
     bands cleanly.
-  - `dna-itp`: 60 × 8 × 4 mm 1% agarose channel (`AgaroseChannel`), discontinuous weak-buffer
-    Tris–HCl (LE) / Tris–Glycine (TE) at 120 V stacking three initially diffuse dsDNA bands
-    (100, 500, 1500 bp) onto the moving pH and conductivity boundary.
+  - `dna-itp`: 60 × 8 × 4 mm 1% agarose channel (`AgaroseChannel`), structured all-hex mesh
+    seeded to 0.5 mm along the electrophoresis axis (120 × 4 × 2 = 960 hex8), discontinuous
+    weak-buffer Tris–HCl (LE) / Tris–Glycine (TE) at 120 V stacking three initially diffuse dsDNA
+    bands (100, 500, 1500 bp) onto the moving pH and conductivity boundary.
 
 ## Commands
 
 - `model.electrophoresis.buffers` — list built-in buffers, ions (with `acid_base` $\text{p}K_a$), dyes and ladders.
 - `model.material.gel` — create a gel/buffer material with cited conductivity, EOF and thermal properties.
-- `model.electrophoresis.ladder` — create a ready-to-solve electrophoresis step populated with a DNA or protein ladder.
-- `model.boundary_condition.create` (`electric_potential`, `concentration`, `species_outflow`) and `model.load.create` (`current_density`, `species_flux`).
+- `model.electrophoresis.ladder` — create a ready-to-solve electrophoresis step populated with a DNA or protein ladder (with optional `thermal_coupling` and `detectors`).
+- `model.electrophoresis.preview` — instant $t = 0$ concentration/potential/pH/temperature preview contour on the current mesh.
+- `model.electrophoresis.assay.export` / `model.electrophoresis.assay.apply` — save and reuse geometry-independent assay templates across different chips or gels.
+- `model.boundary_condition.create` (`electric_potential`, `concentration`, `species_outflow`, `temperature`) and `model.load.create` (`current_density`, `species_flux`, `convection`, `surface_flux`, `heat_source`).
 - `solve.electric` — solve steady ohmic conduction.
 - `solve.electrophoresis` — solve steady or transient electrophoresis (also dispatched by `solve.run`).
-- `solve.probe`, `results.contour` (`concentration` with optional `species`, `electric_potential`, `conductivity`, `ph`, `electric_field`, `current_density`, `joule_heating`), `results.path`, `results.xy`, `results.export.vtu`, `results.export.csv`.
-
-## Planned further extensions
-
-- Coupled Joule heating (`Q = J · E` feeding transient heat transfer) with temperature-dependent
-  buffer conductivity, viscosity and species mobility.
+- `solve.sweep` (and `fieldcraft-cli sweep <spec.json> [--out FILE.csv]`) — batch parameter and geometry trend sweeps returning JSON + CSV.
+- `solve.probe`, `results.contour` (`concentration` with optional `species`, `electric_potential`, `conductivity`, `ph`, `temperature`, `electric_field`, `current_density`, `joule_heating`), `results.path`, `results.xy`, `results.export.vtu`, `results.export.csv`.
 
 ## References
+
+- J. H. Knox, K. A. McCormack, *Temperature effects in capillary electrophoresis. 1: Internal capillary temperature and effect upon performance*, Chromatographia 38:207–214, 1994.
+- D. Erickson, D. Sinton, D. Li, *Joule heating and heat transfer in poly(dimethylsiloxane) microfluidic systems*, Lab Chip 3(3):141–149, 2003.
+- G. Y. Tang, C. Yang, C. K. Chai, H. Q. Gong, *Joule heating effect on electroosmotic flow and mass species transport in a microcapillary*, Int. J. Heat Mass Transfer 47(2):215–227, 2004.
 
 - F. Kohlrausch, *Ueber Concentrations-Verschiebungen durch Electrolyse im Inneren von Lösungen und Lösungsgemischen*, Ann. Phys. 298(10):209–239, 1897.
 - J. Newman, K. E. Thomas-Alyea, *Electrochemical Systems*, 3rd ed., Wiley, 2004.

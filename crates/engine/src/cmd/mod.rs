@@ -55,6 +55,7 @@ pub(crate) mod sizes;
 pub(crate) mod solve;
 pub(crate) mod stitch;
 mod supports;
+pub mod sweep;
 mod symmetry;
 mod tags;
 mod typed_path;
@@ -253,6 +254,10 @@ pub static ALL: &[CommandSpec] = &[
     electrophoresis::GEL_MATERIAL,
     electrophoresis::BUFFERS,
     electrophoresis::LADDER_STEP,
+    electrophoresis::PREVIEW,
+    electrophoresis::ASSAY_EXPORT,
+    electrophoresis::ASSAY_APPLY,
+    sweep::SWEEP,
     solve::EXPLICIT,
     solve::HISTORY,
     solve::SETTINGS,

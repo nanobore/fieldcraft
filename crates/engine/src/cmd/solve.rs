@@ -489,6 +489,10 @@ fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
                 "final_spread": sp.spread_history.last(),
                 "peak_position": sp.peak_position,
                 "peak_concentration": sp.peak_concentration,
+                "initial_peak_concentration": sp.initial_peak_concentration,
+                "enrichment_factor": sp.enrichment_factor,
+                "compression_ratio": sp.compression_ratio,
+                "plate_count": sp.plate_count,
                 "initial_mass": sp.mass_history.first(),
                 "final_mass": sp.mass_history.last(),
                 "total_eluted": sp.total_eluted,
@@ -496,7 +500,45 @@ fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
             })
         })
         .collect();
+    let resolutions: Vec<Value> = r
+        .resolutions
+        .iter()
+        .map(|br| {
+            json!({
+                "species_a": br.species_a,
+                "species_b": br.species_b,
+                "separation": br.separation,
+                "resolution": br.resolution,
+            })
+        })
+        .collect();
+    let detectors: Vec<Value> = r
+        .detectors
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "species": d.species.iter().map(|sp| json!({
+                    "name": sp.name,
+                    "retention_time": sp.retention_time,
+                    "temporal_spread": sp.temporal_spread,
+                    "peak_signal": sp.peak_signal,
+                    "peak_time": sp.peak_time,
+                })).collect::<Vec<_>>(),
+                "temporal_resolutions": d.temporal_resolutions.iter().map(|tr| json!({
+                    "species_a": tr.species_a,
+                    "species_b": tr.species_b,
+                    "resolution": tr.resolution,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let ph_range = r.ph_frames.last().filter(|f| !f.is_empty()).map(|f| {
+        let lo = f.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        [lo, hi]
+    });
+    let temperature_range = r.temperature_frames.last().filter(|f| !f.is_empty()).map(|f| {
         let lo = f.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         [lo, hi]
@@ -512,6 +554,11 @@ fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
         "total_power": r.electric.total_power,
         "picard_iterations": r.picard_iterations,
         "ph_range": ph_range,
+        "temperature_range": temperature_range,
+        "max_temperature_rise": (!r.temperature_frames.is_empty()).then_some(r.max_temperature_rise),
+        "min_resolution": r.min_resolution,
+        "resolutions": resolutions,
+        "detectors": detectors,
         "species": species,
         "warnings": r.warnings,
     });
@@ -1934,6 +1981,7 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
             let phi_frame = r.potential_at_frame(frame);
             let cond_frame = r.conductivity_at_frame(frame);
             let ph_frame = r.ph_at_frame(frame);
+            let temp_frame = r.temperature_at_frame(frame);
             let out = nodes
                 .iter()
                 .map(|&l| {
@@ -1957,6 +2005,9 @@ fn probe_implicit(model: &fieldcraft_model::Model, result: &ImplicitResult, step
                     }
                     if let Some(ph) = ph_frame.and_then(|f| f.get(i)) {
                         entry["ph"] = json!(ph);
+                    }
+                    if let Some(temp) = temp_frame.and_then(|f| f.get(i)) {
+                        entry["temperature"] = json!(temp);
                     }
                     Ok(entry)
                 })

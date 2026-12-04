@@ -310,7 +310,15 @@ impl Model {
             }
             if let Procedure::Electrophoresis(ep) = &mut step.procedure {
                 for sp in &mut ep.species {
-                    if let crate::InitialConcentration::Set { set, .. } = &mut sp.initial {
+                    match &mut sp.initial {
+                        crate::InitialConcentration::Set { set, .. }
+                        | crate::InitialConcentration::DistanceBand { set, .. }
+                        | crate::InitialConcentration::DistanceInterface { set, .. } => swap(set, from, to),
+                        _ => {}
+                    }
+                }
+                for det in &mut ep.detectors {
+                    if let crate::DetectorKind::Set { set } = &mut det.kind {
                         swap(set, from, to);
                     }
                 }

@@ -38,7 +38,9 @@ fn fields(result: &StepResult) -> Vec<Field> {
 fn stored_frames(result: &StepResult, field: Field) -> usize {
     match result.kind() {
         Kind::Heat(h) if field != Field::HeatFlux => h.frames.len(),
-        Kind::Electrophoresis(ep) if matches!(field, Field::Concentration | Field::ElectricPotential | Field::Conductivity | Field::Ph) => {
+        Kind::Electrophoresis(ep)
+            if matches!(field, Field::Concentration | Field::ElectricPotential | Field::Conductivity | Field::Ph | Field::Temperature) =>
+        {
             ep.times.len()
         }
         Kind::Explicit(e) => e.frames.len(),

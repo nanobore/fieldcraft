@@ -714,7 +714,19 @@ pub const AGAROSE_CHANNEL: &str = r#"{"commands": [
 pub fn dna_ladder() -> Value {
     json!([
         {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
-        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 1.5}},
+        {
+            "command": "mesh.seed.edge",
+            "params": {
+                "edges": [
+                    {"body": "AgaroseChannel", "edge": "F1:+y|F1:+z"},
+                    {"body": "AgaroseChannel", "edge": "F1:+y|F1:-z"},
+                    {"body": "AgaroseChannel", "edge": "F1:+z|F1:-y"},
+                    {"body": "AgaroseChannel", "edge": "F1:-y|F1:-z"}
+                ],
+                "size": 0.5
+            }
+        },
+        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 2.0}},
         {"command": "model.set.create", "params": {"name": "gel", "geometry": [{"body": "AgaroseChannel"}]}},
         {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "F1:-x"}]}},
         {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "F1:+x"}]}},
@@ -760,7 +772,19 @@ pub fn dna_itp() -> Value {
     };
     json!([
         {"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}},
-        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 1.25}},
+        {
+            "command": "mesh.seed.edge",
+            "params": {
+                "edges": [
+                    {"body": "AgaroseChannel", "edge": "F1:+y|F1:+z"},
+                    {"body": "AgaroseChannel", "edge": "F1:+y|F1:-z"},
+                    {"body": "AgaroseChannel", "edge": "F1:+z|F1:-y"},
+                    {"body": "AgaroseChannel", "edge": "F1:-y|F1:-z"}
+                ],
+                "size": 0.5
+            }
+        },
+        {"command": "mesh.hex.generate", "params": {"body": "AgaroseChannel", "size": 2.0}},
         {"command": "model.set.create", "params": {"name": "gel", "geometry": [{"body": "AgaroseChannel"}]}},
         {"command": "model.set.create", "params": {"name": "cathode", "geometry": [{"body": "AgaroseChannel", "face": "F1:-x"}]}},
         {"command": "model.set.create", "params": {"name": "anode", "geometry": [{"body": "AgaroseChannel", "face": "F1:+x"}]}},
@@ -869,12 +893,31 @@ mod tests {
         assert!((volume - 15.0f64.powi(3)).abs() < 1e-9, "{volume}");
     }
 
+    fn max_element_dx_mm(s: &Session) -> f64 {
+        s.model
+            .elements()
+            .values()
+            .map(|e| {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &n in &e.nodes {
+                    let x = crate::units::to_geometry_point(s.model.node(n).unwrap().xyz)[0];
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                }
+                hi - lo
+            })
+            .fold(0.0_f64, f64::max)
+    }
+
     #[test]
     fn the_dna_ladder_sample_opens_and_separates_bands() {
         let mut s = Session::default();
         s.execute("file.sample", &json!({"name": "dna-ladder"})).unwrap();
         assert!(s.design.is_some(), "dna-ladder should carry a real SolidCraft B-rep design");
         assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Hex8));
+        assert_eq!(s.model.elements().len(), 120 * 4 * 2);
+        let dx = max_element_dx_mm(&s);
+        assert!(dx <= 0.501, "expected <= 0.5 mm axial element depth, got {dx:.4} mm");
         let out = s.execute("solve.electrophoresis", &json!({"step": "DNA_100bp_Run"})).unwrap();
         let species = out["species"].as_array().unwrap();
         assert_eq!(species.len(), 7);
@@ -897,6 +940,9 @@ mod tests {
         s.execute("file.sample", &json!({"name": "dna-itp"})).unwrap();
         assert!(s.design.is_some(), "dna-itp should carry a real SolidCraft B-rep design");
         assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Hex8));
+        assert_eq!(s.model.elements().len(), 120 * 4 * 2);
+        let dx = max_element_dx_mm(&s);
+        assert!(dx <= 0.501, "expected <= 0.5 mm axial element depth, got {dx:.4} mm");
         // Shorten the transient horizon in the fast trunk-gate check; the full 900 s 3D run is
         // covered by `the_dna_itp_sample_opens_and_stacks_dna_bands` below.
         let mut step = s.model.step("DNA_ITP_Stack").unwrap().clone();

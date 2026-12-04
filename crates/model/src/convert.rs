@@ -527,6 +527,22 @@ impl Quantities for Step {
                     f(Q::Time, &mut tr.increment);
                 }
                 f(Q::Temperature, &mut ep.temperature);
+                if let Some(tc) = &mut ep.thermal_coupling {
+                    f(Q::Temperature, &mut tc.reference_temperature);
+                    f(Q::Temperature, &mut tc.initial_temperature);
+                    f(Q::ThermalExpansion, &mut tc.conductivity_temp_coeff);
+                    f(Q::ThermalExpansion, &mut tc.mobility_temp_coeff);
+                }
+                for det in &mut ep.detectors {
+                    match &mut det.kind {
+                        crate::DetectorKind::Point { position } => each(position, Q::Length, f),
+                        crate::DetectorKind::Plane { position, half_width, .. } => {
+                            f(Q::Length, position);
+                            f(Q::Length, half_width);
+                        }
+                        crate::DetectorKind::Set { .. } => {}
+                    }
+                }
                 for sp in &mut ep.species {
                     f(Q::Diffusivity, &mut sp.diffusivity);
                     match &mut sp.mobility {
@@ -549,7 +565,18 @@ impl Quantities for Step {
                             f(Q::Length, position);
                             f(Q::Length, width);
                         }
-                        crate::InitialConcentration::Uniform { .. } | crate::InitialConcentration::Set { .. } => {}
+                        crate::InitialConcentration::DistanceBand { distance, sigma, .. } => {
+                            f(Q::Length, distance);
+                            f(Q::Length, sigma);
+                        }
+                        crate::InitialConcentration::DistanceInterface { distance, width, .. } => {
+                            f(Q::Length, distance);
+                            f(Q::Length, width);
+                        }
+                        crate::InitialConcentration::Uniform { .. }
+                        | crate::InitialConcentration::Set { .. }
+                        | crate::InitialConcentration::PotentialBand { .. }
+                        | crate::InitialConcentration::PotentialInterface { .. } => {}
                     }
                 }
             }

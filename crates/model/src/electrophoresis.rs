@@ -584,9 +584,75 @@ pub enum InitialConcentration {
         left: f64,
         right: f64,
     },
+    /// Geometry-agnostic Gaussian sample plug positioned at mesh geodesic distance `distance` (m)
+    /// from a named boundary set `set` (e.g. `"cathode"`), with standard deviation `sigma` (m).
+    /// Works on straight, curved, serpentine, tapered, or rotated 3D chips without CAD splitting.
+    DistanceBand {
+        set: String,
+        distance: f64,
+        sigma: f64,
+        amplitude: f64,
+        #[serde(default)]
+        background: f64,
+    },
+    /// Geometry-agnostic smooth tanh LE/TE electrolyte step positioned at mesh geodesic distance
+    /// `distance` (m) from boundary set `set`, transitioning from `near` (closer to `set`) to
+    /// `far` (farther from `set`) over transition half-width `width` (m).
+    DistanceInterface {
+        set: String,
+        distance: f64,
+        #[serde(default)]
+        width: f64,
+        near: f64,
+        far: f64,
+    },
+    /// Geometry-agnostic Gaussian sample plug aligned with an equipotential surface of the steady
+    /// electric field: `fraction` ∈ [0, 1] is the normalized potential `(φ - φ_min) / (φ_max - φ_min)`
+    /// and `sigma` (> 0) is the dimensionless width in normalized potential units.
+    PotentialBand {
+        fraction: f64,
+        sigma: f64,
+        amplitude: f64,
+        #[serde(default)]
+        background: f64,
+    },
+    /// Geometry-agnostic smooth tanh LE/TE electrolyte interface aligned with an equipotential
+    /// surface at normalized potential `fraction` ∈ [0, 1], transitioning from `low_potential`
+    /// (cathode side) to `high_potential` (anode side) over dimensionless half-width `width`.
+    PotentialInterface {
+        fraction: f64,
+        #[serde(default)]
+        width: f64,
+        low_potential: f64,
+        high_potential: f64,
+    },
 }
 
 impl InitialConcentration {
+    /// Whether this initial distribution describes a localized analyte band/well (as opposed to
+    /// a background buffer or LE/TE step interface). Used to choose analyte bands when reporting
+    /// pairwise chromatographic/electrophoretic resolution R_s.
+    pub fn is_localized(&self) -> bool {
+        matches!(
+            self,
+            InitialConcentration::Gaussian { .. }
+                | InitialConcentration::Box { .. }
+                | InitialConcentration::Set { .. }
+                | InitialConcentration::DistanceBand { .. }
+                | InitialConcentration::PotentialBand { .. }
+        )
+    }
+
+    /// Optional boundary/node set name referenced by this initial condition.
+    pub fn set_name(&self) -> Option<&str> {
+        match self {
+            InitialConcentration::Set { set, .. }
+            | InitialConcentration::DistanceBand { set, .. }
+            | InitialConcentration::DistanceInterface { set, .. } => Some(set.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             InitialConcentration::Uniform { value } => {
@@ -630,13 +696,45 @@ impl InitialConcentration {
                 nonnegative("interface left concentration", *left)?;
                 nonnegative("interface right concentration", *right)?;
             }
+            InitialConcentration::DistanceBand { set, distance, sigma, amplitude, background } => {
+                check_name("set", set)?;
+                nonnegative("distance band offset", *distance)?;
+                positive("distance band sigma", *sigma)?;
+                nonnegative("distance band amplitude", *amplitude)?;
+                nonnegative("background concentration", *background)?;
+            }
+            InitialConcentration::DistanceInterface { set, distance, width, near, far } => {
+                check_name("set", set)?;
+                nonnegative("distance interface offset", *distance)?;
+                nonnegative("distance interface width", *width)?;
+                nonnegative("distance interface near concentration", *near)?;
+                nonnegative("distance interface far concentration", *far)?;
+            }
+            InitialConcentration::PotentialBand { fraction, sigma, amplitude, background } => {
+                finite("potential band fraction", *fraction)?;
+                if !(0.0..=1.0).contains(fraction) {
+                    return Err(Error::Invalid(format!("potential band fraction must be in [0, 1], got {fraction}")));
+                }
+                positive("potential band sigma", *sigma)?;
+                nonnegative("potential band amplitude", *amplitude)?;
+                nonnegative("background concentration", *background)?;
+            }
+            InitialConcentration::PotentialInterface { fraction, width, low_potential, high_potential } => {
+                finite("potential interface fraction", *fraction)?;
+                if !(0.0..=1.0).contains(fraction) {
+                    return Err(Error::Invalid(format!("potential interface fraction must be in [0, 1], got {fraction}")));
+                }
+                nonnegative("potential interface width", *width)?;
+                nonnegative("potential interface low_potential concentration", *low_potential)?;
+                nonnegative("potential interface high_potential concentration", *high_potential)?;
+            }
         }
         Ok(())
     }
 
-    /// Evaluate the initial concentration at point `xyz` (metres); `in_set` reports whether the
-    /// node belongs to `Set::set`.
-    pub fn evaluate(&self, xyz: [f64; 3], in_set: bool) -> f64 {
+    /// Evaluate the initial concentration at point `xyz` (metres) with optional precomputed
+    /// geodesic `distance` (m) from the referenced set and normalized potential `phi_norm` ∈ [0, 1].
+    pub fn evaluate_with_field(&self, xyz: [f64; 3], in_set: bool, distance: Option<f64>, phi_norm: Option<f64>) -> f64 {
         match *self {
             InitialConcentration::Uniform { value } => value,
             InitialConcentration::Set { value, background, .. } => {
@@ -671,7 +769,53 @@ impl InitialConcentration {
                     right
                 }
             }
+            InitialConcentration::DistanceBand { distance: target, sigma, amplitude, background, .. } => match distance {
+                Some(d) if d.is_finite() => {
+                    let z = (d - target) / sigma;
+                    background + amplitude * libm::exp(-0.5 * z * z)
+                }
+                _ => background,
+            },
+            InitialConcentration::DistanceInterface { distance: target, width, near, far, .. } => match distance {
+                Some(d) if d.is_finite() => {
+                    if width > 0.0 {
+                        let s = 0.5 * (1.0 + libm::tanh((d - target) / width));
+                        near + (far - near) * s
+                    } else if d < target {
+                        near
+                    } else {
+                        far
+                    }
+                }
+                _ => far,
+            },
+            InitialConcentration::PotentialBand { fraction, sigma, amplitude, background } => match phi_norm {
+                Some(p) if p.is_finite() => {
+                    let z = (p - fraction) / sigma;
+                    background + amplitude * libm::exp(-0.5 * z * z)
+                }
+                _ => background,
+            },
+            InitialConcentration::PotentialInterface { fraction, width, low_potential, high_potential } => match phi_norm {
+                Some(p) if p.is_finite() => {
+                    if width > 0.0 {
+                        let s = 0.5 * (1.0 + libm::tanh((p - fraction) / width));
+                        low_potential + (high_potential - low_potential) * s
+                    } else if p < fraction {
+                        low_potential
+                    } else {
+                        high_potential
+                    }
+                }
+                _ => high_potential,
+            },
         }
+    }
+
+    /// Evaluate the initial concentration at point `xyz` (metres); `in_set` reports whether the
+    /// node belongs to `Set::set`.
+    pub fn evaluate(&self, xyz: [f64; 3], in_set: bool) -> f64 {
+        self.evaluate_with_field(xyz, in_set, None, None)
     }
 }
 
@@ -887,6 +1031,229 @@ impl ElectrophoresisNonlinear {
         positive("electrophoresis nonlinear tolerance", self.tolerance)?;
         if !(self.relaxation > 0.0 && self.relaxation <= 1.0 && self.relaxation.is_finite()) {
             return Err(Error::Invalid(format!("electrophoresis relaxation must be in (0, 1], got {}", self.relaxation)));
+        }
+        Ok(())
+    }
+}
+
+/// Maximum virtual detectors allowed on a single electrophoresis step.
+pub const MAX_DETECTORS: usize = 32;
+
+/// A virtual detector (LIF / UV spot, cross-section plane, or boundary set) that records
+/// time-resolved electropherogram traces `c_i(t)` and temporal band resolution `R_s`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Detector {
+    pub name: String,
+    pub kind: DetectorKind,
+}
+
+/// How a virtual electrophoresis detector samples nodal concentrations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DetectorKind {
+    /// Sample at the mesh node nearest to `position` (m).
+    Point { position: [f64; 3] },
+    /// Mean concentration across all nodes of a named set (e.g. an outlet face or cross-section).
+    Set { set: String },
+    /// Mean concentration across all mesh nodes within `half_width` (m) of coordinate plane
+    /// `x[axis] = position` (`axis`: 0=X, 1=Y, 2=Z; when `half_width == 0`, selects the nearest
+    /// nodal slice).
+    Plane {
+        axis: u8,
+        position: f64,
+        #[serde(default)]
+        half_width: f64,
+    },
+}
+
+impl Detector {
+    pub fn validate(&self) -> Result<()> {
+        check_name("detector", &self.name)?;
+        match &self.kind {
+            DetectorKind::Point { position } => {
+                for &c in position {
+                    finite("detector point coordinate", c)?;
+                }
+            }
+            DetectorKind::Set { set } => check_name("set", set)?,
+            DetectorKind::Plane { axis, position, half_width } => {
+                if *axis > 2 {
+                    return Err(Error::Invalid(format!("detector plane axis must be 0 (X), 1 (Y), or 2 (Z), got {axis}")));
+                }
+                finite("detector plane position", *position)?;
+                nonnegative("detector plane half_width", *half_width)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Default aqueous Walden temperature coefficient α_T = 0.02 K⁻¹ (~2%/°C viscosity decrease near
+/// 25 °C; Knox & McCormack, *Chromatographia* 38:207–214, 1994; Brody & Kern 2004).
+pub const DEFAULT_WALDEN_TEMP_COEFF: f64 = 0.02;
+
+/// Tier 2c electro-thermal Joule heating coupling for electrophoresis: volumetric Joule heating
+/// `Q = J · E` feeds 2D/3D heat transfer, and local temperature `T(x, t)` feeds back into ionic
+/// conductivity `σ(T) = σ(T_ref) [1 + α_σ (T − T_ref)]`, species mobility
+/// `μ(T) = μ(T_ref) [1 + α_μ (T − T_ref)]`, and Stokes–Einstein diffusivity
+/// `D(T) = D(T_ref) (T / T_ref) [1 + α_μ (T − T_ref)]` (Knox & McCormack 1994; Erickson, Sinton
+/// & Li, *Lab Chip* 3:141–149, 2003; Tang et al., *Electrophoresis* 25:3896–3906, 2004).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThermalCoupling {
+    /// Reference temperature T_ref (K) at which baseline conductivity and mobility are given
+    /// (default 298.15 K / 25 °C).
+    #[serde(default = "default_ref_temp")]
+    pub reference_temperature: f64,
+    /// Linear temperature coefficient of electrical conductivity α_σ (K⁻¹, default 0.02).
+    #[serde(default = "default_walden_coeff")]
+    pub conductivity_temp_coeff: f64,
+    /// Linear temperature coefficient of electrophoretic mobility α_μ (K⁻¹, default 0.02).
+    #[serde(default = "default_walden_coeff")]
+    pub mobility_temp_coeff: f64,
+    /// Uniform initial gel temperature T_0 (K) at t = 0 for transient heat transfer (default 298.15 K).
+    #[serde(default = "default_ref_temp")]
+    pub initial_temperature: f64,
+    /// Solve transient heat transfer (`true`, default) or quasi-steady heat transfer at each step (`false`).
+    #[serde(default = "yes_bool")]
+    pub transient_heat: bool,
+}
+
+fn default_ref_temp() -> f64 {
+    REFERENCE_TEMPERATURE
+}
+
+fn default_walden_coeff() -> f64 {
+    DEFAULT_WALDEN_TEMP_COEFF
+}
+
+impl Default for ThermalCoupling {
+    fn default() -> ThermalCoupling {
+        ThermalCoupling {
+            reference_temperature: REFERENCE_TEMPERATURE,
+            conductivity_temp_coeff: DEFAULT_WALDEN_TEMP_COEFF,
+            mobility_temp_coeff: DEFAULT_WALDEN_TEMP_COEFF,
+            initial_temperature: REFERENCE_TEMPERATURE,
+            transient_heat: true,
+        }
+    }
+}
+
+impl ThermalCoupling {
+    pub fn validate(&self) -> Result<()> {
+        positive("thermal coupling reference_temperature", self.reference_temperature)?;
+        positive("thermal coupling initial_temperature", self.initial_temperature)?;
+        nonnegative("thermal coupling conductivity_temp_coeff", self.conductivity_temp_coeff)?;
+        nonnegative("thermal coupling mobility_temp_coeff", self.mobility_temp_coeff)?;
+        if self.conductivity_temp_coeff > 1.0 || self.mobility_temp_coeff > 1.0 {
+            return Err(Error::Invalid("thermal coupling temperature coefficients must be <= 1.0 K^-1".into()));
+        }
+        Ok(())
+    }
+
+    /// Positive conductivity scaling factor `σ(T) / σ(T_ref)` clamped below at 0.1 for safety.
+    pub fn conductivity_factor(&self, temperature: f64) -> f64 {
+        (1.0 + self.conductivity_temp_coeff * (temperature - self.reference_temperature)).max(0.1)
+    }
+
+    /// Positive mobility scaling factor `μ(T) / μ(T_ref)` clamped below at 0.1 for safety.
+    pub fn mobility_factor(&self, temperature: f64) -> f64 {
+        (1.0 + self.mobility_temp_coeff * (temperature - self.reference_temperature)).max(0.1)
+    }
+
+    /// Stokes–Einstein diffusivity scaling factor `D(T) / D(T_ref) = (T / T_ref) * (μ(T) / μ(T_ref))`.
+    pub fn diffusivity_factor(&self, temperature: f64) -> f64 {
+        let t_ratio = (temperature / self.reference_temperature).max(0.1);
+        t_ratio * self.mobility_factor(temperature)
+    }
+}
+
+/// A reservoir boundary concentration included in a reusable [`AssayTemplate`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssayReservoirBc {
+    /// `"cathode"` or `"anode"` — bound to the target geometry's electrode set when applied.
+    pub electrode: String,
+    pub species: String,
+    pub value: f64,
+}
+
+/// Geometry-independent electrophoresis assay/chemistry template that can be saved as JSON and
+/// applied to any imported CAD/mesh geometry by binding only its gel, cathode, and anode sets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssayTemplate {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub buffer: BufferPreset,
+    pub gel: GelKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductivity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electroosmotic_mobility: Option<f64>,
+    pub voltage: f64,
+    #[serde(default = "yes_bool")]
+    pub anode_outflow: bool,
+    pub species: Vec<Species>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reservoir_bcs: Vec<AssayReservoirBc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<crate::ElectrophoresisTransient>,
+    #[serde(default = "yes_bool")]
+    pub electroosmotic: bool,
+    #[serde(default = "yes_bool")]
+    pub joule_heating: bool,
+    #[serde(default = "default_ref_temp")]
+    pub temperature: f64,
+    #[serde(default)]
+    pub coupling: CouplingMode,
+    #[serde(default)]
+    pub nonlinear: ElectrophoresisNonlinear,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_coupling: Option<ThermalCoupling>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detectors: Vec<Detector>,
+}
+
+impl AssayTemplate {
+    pub fn validate(&self) -> Result<()> {
+        check_name("assay", &self.name)?;
+        self.gel.validate()?;
+        if let Some(s) = self.conductivity {
+            positive("assay conductivity", s)?;
+        }
+        if let Some(e) = self.electroosmotic_mobility {
+            finite("assay electroosmotic_mobility", e)?;
+        }
+        finite("assay voltage", self.voltage)?;
+        if self.species.is_empty() || self.species.len() > MAX_SPECIES {
+            return Err(Error::Invalid(format!("assay needs 1..={MAX_SPECIES} species, got {}", self.species.len())));
+        }
+        for sp in &self.species {
+            sp.validate()?;
+        }
+        for r in &self.reservoir_bcs {
+            if r.electrode != "cathode" && r.electrode != "anode" {
+                return Err(Error::Invalid(format!("reservoir electrode must be `cathode` or `anode`, got `{}`", r.electrode)));
+            }
+            check_name("species", &r.species)?;
+            nonnegative("reservoir concentration", r.value)?;
+        }
+        if let Some(tr) = &self.transient {
+            tr.validate()?;
+        }
+        positive("assay temperature", self.temperature)?;
+        self.nonlinear.validate()?;
+        if let Some(tc) = &self.thermal_coupling {
+            tc.validate()?;
+        }
+        if self.detectors.len() > MAX_DETECTORS {
+            return Err(Error::Invalid(format!("at most {MAX_DETECTORS} detectors allowed")));
+        }
+        for d in &self.detectors {
+            d.validate()?;
         }
         Ok(())
     }
@@ -1220,5 +1587,43 @@ mod tests {
         assert!((iface.evaluate([0.012, 0.0, 0.0], false) - 15.0).abs() < 1e-12);
         assert!((iface.evaluate([0.0, 0.0, 0.0], false) - 10.0).abs() < 1e-8);
         assert!((iface.evaluate([0.06, 0.0, 0.0], false) - 20.0).abs() < 1e-8);
+    }
+
+    #[test]
+    fn geometry_agnostic_ics_detectors_thermal_and_assay_validate() {
+        let db = InitialConcentration::DistanceBand { set: "cathode".into(), distance: 0.008, sigma: 0.001, amplitude: 1.0, background: 0.0 };
+        db.validate().unwrap();
+        assert!(db.is_localized());
+        assert_eq!(db.set_name(), Some("cathode"));
+        assert!((db.evaluate_with_field([0.0; 3], false, Some(0.008), None) - 1.0).abs() < 1e-12);
+        assert!(db.evaluate_with_field([0.0; 3], false, Some(0.011), None) < 0.02);
+
+        let di = InitialConcentration::DistanceInterface { set: "cathode".into(), distance: 0.012, width: 0.001, near: 0.0, far: 20.0 };
+        di.validate().unwrap();
+        assert!(!di.is_localized());
+        assert!((di.evaluate_with_field([0.0; 3], false, Some(0.012), None) - 10.0).abs() < 1e-12);
+
+        let pb = InitialConcentration::PotentialBand { fraction: 0.15, sigma: 0.02, amplitude: 2.0, background: 0.1 };
+        pb.validate().unwrap();
+        assert!(pb.is_localized());
+        assert!((pb.evaluate_with_field([0.0; 3], false, None, Some(0.15)) - 2.1).abs() < 1e-12);
+
+        let pi = InitialConcentration::PotentialInterface { fraction: 0.25, width: 0.02, low_potential: 5.0, high_potential: 25.0 };
+        pi.validate().unwrap();
+        assert!(!pi.is_localized());
+        assert!((pi.evaluate_with_field([0.0; 3], false, None, Some(0.25)) - 15.0).abs() < 1e-12);
+
+        let det = Detector { name: "LIF_50mm".into(), kind: DetectorKind::Plane { axis: 0, position: 0.050, half_width: 0.001 } };
+        det.validate().unwrap();
+
+        let tc = ThermalCoupling::default();
+        tc.validate().unwrap();
+        assert!((tc.conductivity_factor(REFERENCE_TEMPERATURE + 10.0) - 1.2).abs() < 1e-12);
+        assert!((tc.mobility_factor(REFERENCE_TEMPERATURE + 10.0) - 1.2).abs() < 1e-12);
+        assert!(tc.diffusivity_factor(REFERENCE_TEMPERATURE + 10.0) > 1.2);
+
+        // Hostile bounds rejected cleanly without panicking.
+        assert!(InitialConcentration::PotentialBand { fraction: 1.5, sigma: 0.02, amplitude: 1.0, background: 0.0 }.validate().is_err());
+        assert!(ThermalCoupling { conductivity_temp_coeff: -0.1, ..ThermalCoupling::default() }.validate().is_err());
     }
 }

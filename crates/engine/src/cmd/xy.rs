@@ -146,6 +146,9 @@ pub fn plottable(r: &StepResult) -> Vec<Field> {
             if !ep.ph_frames.is_empty() {
                 fields.push(Field::Ph);
             }
+            if !ep.temperature_frames.is_empty() {
+                fields.push(Field::Temperature);
+            }
             fields
         }
         Kind::Fluid(_) => Vec::new(),

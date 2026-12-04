@@ -558,6 +558,32 @@ impl Builder<'_> {
         if bc.is_thermal() {
             return self.thermal(owner, bc.target(), Shape::Temperature);
         }
+        match bc {
+            BoundaryCondition::ElectricPotential { target, .. } => {
+                // Highlight electrode faces (or nodal pins when only nodes are given).
+                if let Target::Set(set) = target {
+                    let (faces, total) = self.faces(set);
+                    if !faces.is_empty() {
+                        return self.group(owner, Shape::Surface, Vec::new(), faces, total, 2.2);
+                    }
+                }
+                return self.thermal(owner, target, Shape::Temperature);
+            }
+            BoundaryCondition::Concentration { target, .. } => {
+                return self.thermal(owner, target, Shape::Thermal);
+            }
+            BoundaryCondition::SpeciesOutflow { target, .. } => {
+                // Outward normal exit arrows on open outflow faces/edges.
+                if let Target::Set(set) = target {
+                    let (faces, total) = self.faces(set);
+                    if !faces.is_empty() {
+                        return self.group(owner, Shape::Pressure { onto: false }, Vec::new(), faces, total, 2.0);
+                    }
+                }
+                return self.thermal(owner, target, Shape::Thermal);
+            }
+            _ => {}
+        }
         let mut dofs = bc.dofs().bits();
         // A prescribed non-zero translation moves the nodes: an arrow along the motion; the
         // degrees of freedom it drives are no supports.
@@ -651,8 +677,24 @@ impl Builder<'_> {
                 }
             }
             Load::HeatSource { set, .. } => self.thermal(owner, &Target::Set(set.clone()), Shape::Thermal),
-            // Inside the wall of line elements, or electric/species boundary fluxes: no glyph yet.
-            Load::PipePressure { .. } | Load::CurrentDensity { .. } | Load::SpeciesFlux { .. } => {}
+            Load::CurrentDensity { set, density } => {
+                if density.is_finite() && *density != 0.0 {
+                    let (faces, total) = self.faces(set);
+                    if !faces.is_empty() {
+                        self.group(owner, Shape::Pressure { onto: *density > 0.0 }, Vec::new(), faces, total, 2.0);
+                    }
+                }
+            }
+            Load::SpeciesFlux { set, flux, .. } => {
+                if flux.is_finite() && *flux != 0.0 {
+                    let (faces, total) = self.faces(set);
+                    if !faces.is_empty() {
+                        self.group(owner, Shape::Pressure { onto: *flux > 0.0 }, Vec::new(), faces, total, 2.0);
+                    }
+                }
+            }
+            // Inside the wall of line elements: no glyph yet.
+            Load::PipePressure { .. } => {}
         }
     }
 

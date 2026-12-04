@@ -789,6 +789,24 @@ impl Model {
                                 d.error(&subject, format!("load `{l_name}` applies flux to species `{species}`, which is not in this step"));
                             }
                         }
+                        if ep.thermal_coupling.is_some() {
+                            let has_temp_bc = s
+                                .boundary_conditions
+                                .iter()
+                                .filter_map(|b| self.boundary_conditions.get(b))
+                                .any(|b| matches!(b, BoundaryCondition::Temperature { .. }));
+                            let has_cooling = s
+                                .loads
+                                .iter()
+                                .filter_map(|l| self.loads.get(l))
+                                .any(|l| matches!(l, Load::Convection { .. } | Load::Radiation { .. }));
+                            if !has_temp_bc && !has_cooling && !ep.thermal_coupling.is_some_and(|tc| tc.transient_heat) {
+                                d.warning(
+                                    &subject,
+                                    "quasi-steady thermal coupling has no temperature BC, convection, or radiation; temperature rise is unbounded",
+                                );
+                            }
+                        }
                     }
                 }
             }

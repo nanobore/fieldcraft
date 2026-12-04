@@ -82,10 +82,11 @@ pub use curves::{TableRange, TemperatureDependent, TemperatureTable};
 pub use datums::{Datum, Partition};
 pub use discrete::{Direction, Mass, PointMass, ResolvedDirection, ResolvedMass, ResolvedSpring, Spring};
 pub use electrophoresis::{
-    AcidBase, BOLTZMANN, BufferInfo, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, ELEMENTARY_CHARGE, Electric, ElectrophoresisNonlinear, FARADAY,
-    GAS_CONSTANT, GelKind, H_PLUS_DIFFUSIVITY, H_PLUS_MOBILITY, InitialConcentration, IonPreset, LadderPreset, MAX_SPECIES, MobilityLaw,
-    OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, REFERENCE_TEMPERATURE, SDS_PROTEIN_FREE_MOBILITY, Species, WATER_KW_SI, agarose_pore_radius_nm,
-    dna_agarose_diffusivity, dna_page_diffusivity, dna_radius_of_gyration_nm, gel_material, sds_protein_diffusivity, solve_local_ph, water_ions,
+    AcidBase, AssayReservoirBc, AssayTemplate, BOLTZMANN, BufferInfo, BufferPreset, CouplingMode, DEFAULT_WALDEN_TEMP_COEFF, DNA_FREE_MOBILITY,
+    Detector, DetectorKind, ELEMENTARY_CHARGE, Electric, ElectrophoresisNonlinear, FARADAY, GAS_CONSTANT, GelKind, H_PLUS_DIFFUSIVITY,
+    H_PLUS_MOBILITY, InitialConcentration, IonPreset, LadderPreset, MAX_DETECTORS, MAX_SPECIES, MobilityLaw, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY,
+    REFERENCE_TEMPERATURE, SDS_PROTEIN_FREE_MOBILITY, Species, ThermalCoupling, WATER_KW_SI, agarose_pore_radius_nm, dna_agarose_diffusivity,
+    dna_page_diffusivity, dna_radius_of_gyration_nm, gel_material, sds_protein_diffusivity, solve_local_ph, water_ions,
 };
 pub use fluid_zones::{Axis, Fan, FanDirection, PorousZone, Resistance};
 pub use fluids::{

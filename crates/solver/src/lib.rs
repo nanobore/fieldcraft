@@ -54,7 +54,10 @@ pub use analysis::{
 pub use buckle::{Buckling, BucklingResult, solve_buckle};
 pub use cavity::{CavityMode, CavityResult, solve_cavity};
 pub use driven::{DrivenField, DrivenPoint, DrivenResult, PortMode, solve_driven, solve_driven_fields};
-pub use electrophoresis::{ElectricResult, ElectrodeCurrent, ElectrophoresisResult, SpeciesResult, solve_electric, solve_electrophoresis};
+pub use electrophoresis::{
+    BandResolution, DetectorSpeciesTrace, DetectorTrace, ElectricResult, ElectrodeCurrent, ElectrophoresisResult, SpeciesResult, TemporalResolution,
+    preview_electrophoresis_initial, solve_electric, solve_electrophoresis,
+};
 pub use heat::{HeatResult, solve_heat};
 pub use nonlinear::solve_nonlinear;
 

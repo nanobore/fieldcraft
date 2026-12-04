@@ -1558,6 +1558,9 @@ const PROCEDURE: Field = variants(
                 num("temperature", "Temperature", D::Temperature).help("Buffer/gel operating temperature; defaults to 25 °C.").hint("25 °C"),
                 ELECTROPHORESIS_COUPLING,
                 ELECTROPHORESIS_NONLINEAR,
+                ELECTROPHORESIS_THERMAL_COUPLING,
+                rows_up_to("detectors", "Virtual detectors", ELECTROPHORESIS_DETECTOR, fieldcraft_model::MAX_DETECTORS)
+                    .help("Virtual LIF/UV spots, cross-section planes, or sets recording electropherograms c(t) and temporal resolution R_s."),
             ],
         ),
         variant(
@@ -1664,6 +1667,54 @@ const ELECTROPHORESIS_INITIAL: Field = variants(
                 positive("width", "Transition width", D::Length).help("Smooth tanh half-width of the initial interface.").req().def("1.5"),
                 positive("left", "Left concentration", D::None).help("Concentration on the lower-coordinate side.").req().def("0"),
                 positive("right", "Right concentration", D::None).help("Concentration on the higher-coordinate side.").req().def("20"),
+            ],
+        ),
+        variant(
+            "distance_band",
+            "Distance from set (Gaussian)",
+            &[
+                reference("set", "Anchor set", C::Set).help("Boundary set (e.g. cathode) from which mesh geodesic distance is measured.").req(),
+                positive("distance", "Offset distance", D::Length).help("Geodesic distance along the channel from the anchor set.").req().def("8"),
+                positive("sigma", "Band width σ", D::Length).help("Gaussian standard deviation along the channel.").req().def("1"),
+                positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+            ],
+        ),
+        variant(
+            "distance_interface",
+            "Distance from set (LE/TE step)",
+            &[
+                reference("set", "Anchor set", C::Set).help("Boundary set (e.g. cathode) from which mesh geodesic distance is measured.").req(),
+                positive("distance", "Interface offset", D::Length).help("Geodesic distance from the anchor set to the LE/TE step.").req().def("12"),
+                positive("width", "Transition width", D::Length).help("Smooth tanh half-width of the initial interface.").req().def("1.2"),
+                positive("near", "Near concentration", D::None).help("Concentration on the anchor-set side.").req().def("0"),
+                positive("far", "Far concentration", D::None).help("Concentration on the far side.").req().def("20"),
+            ],
+        ),
+        variant(
+            "potential_band",
+            "Equipotential band (Gaussian)",
+            &[
+                range("fraction", "Normalized potential", D::None, 0.0, 1.0)
+                    .help("Normalized steady potential (φ - φ_min)/(φ_max - φ_min) ∈ [0, 1] along electric field lines.")
+                    .req()
+                    .def("0.15"),
+                positive("sigma", "Normalized width σ", D::None).help("Gaussian width in normalized potential units.").req().def("0.02"),
+                positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+            ],
+        ),
+        variant(
+            "potential_interface",
+            "Equipotential LE/TE step",
+            &[
+                range("fraction", "Normalized potential", D::None, 0.0, 1.0)
+                    .help("Normalized steady potential (φ - φ_min)/(φ_max - φ_min) ∈ [0, 1] of the LE/TE interface.")
+                    .req()
+                    .def("0.20"),
+                positive("width", "Transition width", D::None).help("Smooth tanh half-width in normalized potential units.").req().def("0.02"),
+                positive("low_potential", "Cathode-side concentration", D::None).help("Concentration on the low-potential side.").req().def("0"),
+                positive("high_potential", "Anode-side concentration", D::None).help("Concentration on the high-potential side.").req().def("20"),
             ],
         ),
     ],
@@ -1793,7 +1844,58 @@ const ELECTROPHORESIS_NONLINEAR: Field = group(
         range("relaxation", "Relaxation ω", D::None, 0.05, 1.0).help("Under-relaxation factor ω ∈ (0, 1] for Picard updates.").def("0.8"),
     ],
 )
-.help("Picard iteration controls for coupled electroneutral and weak-buffer electrophoresis.");
+.help("Picard iteration controls for coupled electroneutral, weak-buffer, and electro-thermal electrophoresis.");
+
+const ELECTROPHORESIS_THERMAL_COUPLING: Field = group(
+    "thermal_coupling",
+    "Coupled Joule heating",
+    &[
+        num("reference_temperature", "Reference temperature", D::Temperature)
+            .help("Baseline temperature T_ref at which conductivity and mobility are defined (default 25 °C).")
+            .hint("25 °C"),
+        positive("conductivity_temp_coeff", "Conductivity α_σ", D::Of(Quantity::ThermalExpansion))
+            .help("Walden conductivity temperature coefficient α_σ (default 0.02 K⁻¹).")
+            .def("0.02"),
+        positive("mobility_temp_coeff", "Mobility α_μ", D::Of(Quantity::ThermalExpansion))
+            .help("Walden mobility temperature coefficient α_μ (default 0.02 K⁻¹).")
+            .def("0.02"),
+        num("initial_temperature", "Initial temperature", D::Temperature).help("Uniform gel temperature T₀ at t = 0 (default 25 °C).").hint("25 °C"),
+        flag("transient_heat", "Transient heat transfer")
+            .help("Solve transient heat transfer alongside transport (off solves quasi-steady heat transfer at each step).")
+            .def("true"),
+    ],
+)
+.help("Tier 2c electro-thermal coupling: volumetric Joule heating Q = J·E heats the gel and feeds back into σ(T), μ(T), and D(T).");
+
+const ELECTROPHORESIS_DETECTOR_KIND: Field = variants(
+    "kind",
+    "Detector location",
+    &[
+        variant(
+            "point",
+            "Point spot (LIF/UV)",
+            &[xyz("position", "Position", D::Length).help("3D coordinates [x, y, z] of the virtual detector spot.").req().def("[30, 4, 2]")],
+        ),
+        variant(
+            "plane",
+            "Cross-section plane",
+            &[
+                int("axis", "Axis (0=X, 1=Y, 2=Z)", 0, 2).help("Coordinate axis normal to the detector plane.").req().def("0"),
+                num("position", "Plane position", D::Length).help("Coordinate along the axis where the detector plane sits.").req().def("30"),
+                positive("half_width", "Slice half-width", D::Length)
+                    .help("Half-thickness of the sampled slice (0 picks the nearest nodal slice).")
+                    .def("0"),
+            ],
+        ),
+        variant("set", "Node set", &[reference("set", "Set", C::Set).help("Named set over which concentration is averaged.").req()]),
+    ],
+)
+.help("Where the virtual detector samples concentration.");
+
+const ELECTROPHORESIS_DETECTOR: &[Field] = &[
+    text("name", "Name").help("Unique detector name within the step.").req(),
+    ELECTROPHORESIS_DETECTOR_KIND.req().def(r#"{"type": "plane", "axis": 0, "position": 30, "half_width": 0}"#),
+];
 
 const ELECTROPHORESIS_SPECIES: &[Field] = &[
     text("name", "Name").help("Unique species name within the step.").req(),
@@ -1892,6 +1994,33 @@ pub const LADDER_STEP: &[Field] = &[
                 "Uniform",
                 &[positive("value", "Concentration", D::None).help("Uniform initial concentration everywhere.").req().def("0")],
             ),
+            variant(
+                "distance_band",
+                "Distance from set (Gaussian)",
+                &[
+                    reference("set", "Anchor set", C::Set).help("Boundary set (e.g. cathode) from which mesh geodesic distance is measured.").req(),
+                    positive("distance", "Offset distance", D::Length)
+                        .help("Geodesic distance along the channel from the anchor set.")
+                        .req()
+                        .def("8"),
+                    positive("sigma", "Band width σ", D::Length).help("Gaussian standard deviation along the channel.").req().def("1"),
+                    positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                    positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+                ],
+            ),
+            variant(
+                "potential_band",
+                "Equipotential band (Gaussian)",
+                &[
+                    range("fraction", "Normalized potential", D::None, 0.0, 1.0)
+                        .help("Normalized steady potential (φ - φ_min)/(φ_max - φ_min) ∈ [0, 1].")
+                        .req()
+                        .def("0.15"),
+                    positive("sigma", "Normalized width σ", D::None).help("Gaussian width in normalized potential units.").req().def("0.02"),
+                    positive("amplitude", "Peak amplitude", D::None).help("Peak concentration above background.").req().def("1"),
+                    positive("background", "Background", D::None).help("Uniform background concentration.").def("0"),
+                ],
+            ),
         ],
     )
     .help("Initial concentration distribution of the loaded sample well.")
@@ -1905,6 +2034,40 @@ pub const LADDER_STEP: &[Field] = &[
         .def("true"),
     flag("joule_heating", "Compute Joule heating").help("Report volumetric Joule heating Q = J · E and total power.").def("true"),
     num("temperature", "Temperature", D::Temperature).help("Buffer/gel operating temperature; defaults to 25 °C.").hint("25 °C"),
+    ELECTROPHORESIS_THERMAL_COUPLING,
+    rows_up_to("detectors", "Virtual detectors", ELECTROPHORESIS_DETECTOR, fieldcraft_model::MAX_DETECTORS)
+        .help("Virtual LIF/UV spots, cross-section planes, or sets recording electropherograms c(t) and temporal resolution R_s."),
+];
+
+pub const ELECTROPHORESIS_PREVIEW: &[Field] =
+    &[reference("step", "Step", C::Step).help("Electrophoresis step to preview at t = 0; auto-selects when empty.")];
+
+pub const ASSAY_EXPORT: &[Field] = &[
+    reference("step", "Step", C::Step).help("Electrophoresis step to export as a geometry-independent assay template."),
+    text("name", "Assay name").help("Name stored inside the exported assay template."),
+    text("description", "Description").help("Optional notes describing the assay chemistry."),
+    path("path", "Save JSON to", true).help("Optional file path to write the assay template JSON."),
+];
+
+pub const ASSAY_APPLY: &[Field] = &[
+    path("path", "Assay JSON file", false).help("Path to a saved assay template JSON (or pass inline `assay` object in scripts)."),
+    text("assay", "Assay JSON").help("Inline assay template JSON object (as returned by model.electrophoresis.assay.export), instead of `path`."),
+    text("step", "Step name").help("Name of the created electrophoresis step; defaults to the assay's name."),
+    reference("gel_set", "Gel domain set", C::Set).help("Element set of the gel/channel domain.").req(),
+    reference("cathode_set", "Cathode set", C::Set).help("Node/face set of the 0 V cathode electrode.").req(),
+    reference("anode_set", "Anode set", C::Set).help("Node/face set of the positive anode electrode.").req(),
+    num("voltage", "Anode voltage", D::Of(Quantity::ElectricPotential)).help("Optional voltage override (V); defaults to the assay's voltage."),
+    text("material_name", "Material name").help("Optional material name; defaults to `<assay>_Gel`."),
+];
+
+pub const SWEEP: &[Field] = &[
+    text("base_sample", "Base sample").help("Optional built-in sample name to start each case from (uses the active model when empty)."),
+    text("base_script", "Base script").help("Optional JSON array of {\"command\", \"params\"} to construct the base model."),
+    reference("step", "Step", C::Step).help("Electrophoresis step to solve in each case; auto-selects when empty."),
+    int("max_cases", "Max cases", 1, 200).help("Safety cap on total sweep cases (at most 200).").def("50"),
+    text("grid", "Parameter grid").help("Cartesian grid object ({geometries, voltages, gel_percents, temperatures, end_times, bc_values})."),
+    text("cases", "Explicit cases").help("Explicit array of sweep case objects (merged after any `grid` cases)."),
+    path("csv_path", "Export CSV to", true).help("Optional file path to write the sweep summary table as CSV."),
 ];
 
 const OUTPUT: Field = multi(

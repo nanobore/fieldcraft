@@ -22,14 +22,18 @@
 //! index order, and sparse matrix–vector products use [`Csr::mul`], so results are bit-for-bit
 //! identical on any thread count.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use fieldcraft_fem::transport::{ElectricPoint, TransportElement, boundary_face_weights, edge_weights, outflow_edge_matrix, outflow_face_matrix};
+use fieldcraft_fem::heat::face_film;
+use fieldcraft_fem::transport::{
+    ElectricPoint, TransportElement, boundary_face_weights, edge_film, edge_weights, outflow_edge_matrix, outflow_face_matrix,
+};
 use fieldcraft_fem::{DofLayout, DofSet};
 use fieldcraft_model::{
-    BoundaryCondition, CouplingMode, ELECTRIC_POTENTIAL_DOF, Electrophoresis, ElementEdge, ElementFace, ElementKind, FARADAY, H_PLUS_DIFFUSIVITY,
-    H_PLUS_MOBILITY, InitialConcentration, Load, Model, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, Procedure, Resolved, SectionKind, Species, Step,
-    solve_local_ph, water_ions,
+    BoundaryCondition, CouplingMode, Detector, DetectorKind, ELECTRIC_POTENTIAL_DOF, Electrophoresis, ElementEdge, ElementFace, ElementKind, FARADAY,
+    H_PLUS_DIFFUSIVITY, H_PLUS_MOBILITY, InitialConcentration, Load, Model, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, Procedure, Resolved,
+    SectionKind, Species, Step, TEMPERATURE_DOF, ThermalCoupling, solve_local_ph, water_ions,
 };
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
@@ -106,6 +110,66 @@ pub struct SpeciesResult {
     /// boundaries over the run (same units as `mass_history`; `final_mass + total_eluted ≈ initial_mass`).
     #[serde(default)]
     pub total_eluted: f64,
+    /// Maximum nodal concentration at the initial frame (t = 0).
+    #[serde(default)]
+    pub initial_peak_concentration: f64,
+    /// Peak concentration enrichment ratio `peak_concentration / initial_peak_concentration` (> 1
+    /// indicates isotachophoretic stacking).
+    #[serde(default)]
+    pub enrichment_factor: f64,
+    /// Spatial band compression ratio `σ_0 / σ_final` along the migration axis (> 1 indicates band
+    /// focusing/stacking).
+    #[serde(default)]
+    pub compression_ratio: f64,
+    /// Theoretical plate count `N = (||x_final - x_0|| / σ_final)²` (Giddings 1991).
+    #[serde(default)]
+    pub plate_count: f64,
+}
+
+/// Pairwise spatial separation and chromatographic/electrophoretic resolution between two adjacent
+/// analyte bands (`R_s = ||x_a - x_b|| / (2 * (σ_a + σ_b))`; Foley & Dorsey 1983; Giddings 1991).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BandResolution {
+    pub species_a: String,
+    pub species_b: String,
+    /// Euclidean separation distance between final centroids, m.
+    pub separation: f64,
+    /// Dimensionless spatial resolution R_s (≥ 1.5 indicates baseline separation).
+    pub resolution: f64,
+}
+
+/// Pairwise temporal resolution at a virtual detector (`R_s = |t_R,a - t_R,b| / (2 * (σ_t,a + σ_t,b))`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TemporalResolution {
+    pub species_a: String,
+    pub species_b: String,
+    /// Dimensionless temporal resolution R_s at the detector.
+    pub resolution: f64,
+}
+
+/// Electropherogram trace of one species at a virtual detector.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DetectorSpeciesTrace {
+    pub name: String,
+    /// Sampled concentration at each recorded frame time in [`ElectrophoresisResult::times`].
+    pub signal: Vec<f64>,
+    /// Retention / migration time `t_R = ∫ t S(t) dt / ∫ S(t) dt` (s), when signal is non-zero.
+    pub retention_time: Option<f64>,
+    /// Temporal standard deviation `σ_t` (s) around `t_R`, when signal is non-zero.
+    pub temporal_spread: Option<f64>,
+    /// Peak concentration signal observed at the detector.
+    pub peak_signal: f64,
+    /// Time (s) of the peak signal, when signal is non-zero.
+    pub peak_time: Option<f64>,
+}
+
+/// Virtual detector (LIF / UV spot, cross-section plane, or boundary set) electropherogram result.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DetectorTrace {
+    pub name: String,
+    pub species: Vec<DetectorSpeciesTrace>,
+    #[serde(default)]
+    pub temporal_resolutions: Vec<TemporalResolution>,
 }
 
 impl SpeciesResult {
@@ -141,12 +205,33 @@ pub struct ElectrophoresisResult {
     /// Total nonlinear Picard iterations taken across the run (0 in Tier 1).
     #[serde(default)]
     pub picard_iterations: usize,
+    /// Adjacent-pair spatial band resolutions `R_s` across localized analyte species at the final frame.
+    #[serde(default)]
+    pub resolutions: Vec<BandResolution>,
+    /// Smallest adjacent-pair spatial resolution `R_s` across localized analyte species (`None` when
+    /// fewer than two localized bands exist).
+    #[serde(default)]
+    pub min_resolution: Option<f64>,
+    /// Time-resolved electropherogram traces recorded at configured virtual detectors.
+    #[serde(default)]
+    pub detectors: Vec<DetectorTrace>,
+    /// Nodal temperature `T(x, t)` (K) at each recorded frame when Tier 2c `thermal_coupling` is active.
+    #[serde(default)]
+    pub temperature_frames: Vec<Vec<f64>>,
+    /// Maximum temperature rise `max(T - T_ref)` (K) over the run when `thermal_coupling` is active.
+    #[serde(default)]
+    pub max_temperature_rise: f64,
 }
 
 impl ElectrophoresisResult {
     /// Look up one species result by name.
     pub fn species_by_name(&self, name: &str) -> Option<&SpeciesResult> {
         self.species.iter().find(|s| s.name == name)
+    }
+
+    /// Look up one virtual detector trace by name.
+    pub fn detector_by_name(&self, name: &str) -> Option<&DetectorTrace> {
+        self.detectors.iter().find(|d| d.name == name)
     }
 
     /// Nodal electric potential φ (V) at recorded `frame` (falls back to static `electric.potential`
@@ -164,6 +249,11 @@ impl ElectrophoresisResult {
     pub fn ph_at_frame(&self, frame: usize) -> Option<&[f64]> {
         self.ph_frames.get(frame).map(Vec::as_slice)
     }
+
+    /// Nodal temperature (K) at recorded `frame`, when available (Tier 2c `thermal_coupling`).
+    pub fn temperature_at_frame(&self, frame: usize) -> Option<&[f64]> {
+        self.temperature_frames.get(frame).map(Vec::as_slice)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +265,8 @@ struct Elem {
     thickness: f64,
     conductivity: [f64; 3],
     eof_mobility: f64,
+    thermal_k: [f64; 3],
+    thermal_rho_cp: f64,
 }
 
 impl Elem {
@@ -193,7 +285,7 @@ struct ElectricMesh {
 }
 
 impl ElectricMesh {
-    fn new(model: &Model, resolved: &Resolved, max_dofs: usize, require_electric: bool) -> Result<ElectricMesh> {
+    fn new(model: &Model, resolved: &Resolved, max_dofs: usize, require_electric: bool, require_thermal: bool) -> Result<ElectricMesh> {
         let mut raw = Vec::new();
         let mut dim: Option<usize> = None;
         let mut default_thickness = 1.0;
@@ -228,10 +320,22 @@ impl ElectricMesh {
                     return Err(Error::Invalid(format!("material `{}` has no electrical properties (`electric`)", section.material)));
                 }
             };
+            let (thermal_k, thermal_rho_cp) = if require_thermal {
+                let k = material
+                    .thermal
+                    .and_then(|t| t.conductivity)
+                    .ok_or_else(|| Error::Invalid(format!("material `{}` has no thermal conductivity for thermal_coupling", section.material)))?
+                    .axes();
+                let cp = material.thermal.and_then(|t| t.specific_heat).unwrap_or(0.0);
+                let rho = material.density.unwrap_or(0.0);
+                (k, rho * cp)
+            } else {
+                ([0.0; 3], 0.0)
+            };
             let set = resolved.sets.get(&section.set).ok_or_else(|| Error::Invalid(format!("set `{}` is not resolved", section.set)))?;
             for &label in &set.elements {
                 let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
-                raw.push((label, el.kind, el.nodes.clone(), thickness, conductivity, eof));
+                raw.push((label, el.kind, el.nodes.clone(), thickness, conductivity, eof, thermal_k, thermal_rho_cp));
             }
         }
         if raw.is_empty() {
@@ -248,10 +352,10 @@ impl ElectricMesh {
             .map(|l| model.node(*l).map(|n| n.xyz).ok_or_else(|| Error::Invalid(format!("node {l} is missing"))))
             .collect::<Result<_>>()?;
         let mut elements = Vec::with_capacity(raw.len());
-        for (label, kind, nodes, thickness, conductivity, eof_mobility) in raw {
+        for (label, kind, nodes, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp) in raw {
             let idx: Vec<usize> = nodes.iter().filter_map(|n| layout.node(*n)).collect();
             let el_xyz = idx.iter().filter_map(|i| xyz.get(*i).copied()).collect();
-            elements.push(Elem { label, kind, nodes: idx, xyz: el_xyz, thickness, conductivity, eof_mobility });
+            elements.push(Elem { label, kind, nodes: idx, xyz: el_xyz, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp });
         }
         Ok(ElectricMesh { labels, xyz, elements, layout, dim: dim.unwrap_or(3), default_thickness })
     }
@@ -629,7 +733,7 @@ fn find_step<'m>(model: &'m Model, step: Option<&str>, kind: &str, pred: impl Fn
 pub fn solve_electric(model: &Model, step: Option<&str>, limits: &Limits) -> Result<ElectricResult> {
     let resolved = model.resolve()?;
     let step = find_step(model, step, "electric_conduction", |p| matches!(p, Procedure::ElectricConduction {}))?;
-    let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, true)?;
+    let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, true, false)?;
     let warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).collect();
     let (res, _) = solve_electric_on(model, &resolved, &mesh, step, limits, &warnings)?;
     Ok(res)
@@ -797,11 +901,36 @@ fn build_species_result(
         centroid_history.push(ctr);
         spread_history.push(spr);
     }
+    let first = frames.first().map(Vec::as_slice).unwrap_or_default();
+    let initial_peak_raw = first.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let initial_peak_concentration = if initial_peak_raw.is_finite() { initial_peak_raw.max(0.0) } else { 0.0 };
+
     let last = frames.last().map(Vec::as_slice).unwrap_or_default();
     let (peak_idx, peak_concentration) =
         last.iter().enumerate().fold((0usize, f64::NEG_INFINITY), |(bi, bv), (i, &v)| if v > bv { (i, v) } else { (bi, bv) });
     let peak_position = xyz.get(peak_idx).copied().unwrap_or([0.0; 3]);
     let peak_concentration = if peak_concentration.is_finite() { peak_concentration } else { 0.0 };
+
+    let enrichment_factor = if initial_peak_concentration > 0.0 { peak_concentration / initial_peak_concentration } else { 1.0 };
+
+    let (c0, c1) = (centroid_history.first().copied().unwrap_or([0.0; 3]), centroid_history.last().copied().unwrap_or([0.0; 3]));
+    let disp = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2]];
+    let travel = (disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2]).sqrt();
+    let s0 = spread_history.first().copied().unwrap_or([0.0; 3]);
+    let s1 = spread_history.last().copied().unwrap_or([0.0; 3]);
+    let (sig0, sig1) = if travel > 1.0e-12 {
+        let u = [disp[0] / travel, disp[1] / travel, disp[2] / travel];
+        let p0 = ((u[0] * s0[0]).powi(2) + (u[1] * s0[1]).powi(2) + (u[2] * s0[2]).powi(2)).sqrt();
+        let p1 = ((u[0] * s1[0]).powi(2) + (u[1] * s1[1]).powi(2) + (u[2] * s1[2]).powi(2)).sqrt();
+        (p0, p1)
+    } else {
+        let p0 = (s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2]).sqrt();
+        let p1 = (s1[0] * s1[0] + s1[1] * s1[1] + s1[2] * s1[2]).sqrt();
+        (p0, p1)
+    };
+    let compression_ratio = if sig1 > 0.0 && sig0 > 0.0 { sig0 / sig1 } else { 1.0 };
+    let plate_count = if sig1 > 0.0 && travel > 0.0 { (travel / sig1).powi(2) } else { 0.0 };
+
     SpeciesResult {
         name,
         frames,
@@ -813,7 +942,769 @@ fn build_species_result(
         gmres_iterations,
         eluted_flux_history,
         total_eluted,
+        initial_peak_concentration,
+        enrichment_factor,
+        compression_ratio,
+        plate_count,
     }
+}
+
+/// Pairwise spatial resolution R_s = ||x_a - x_b|| / (2 * (σ_a + σ_b)) across adjacent localized
+/// analyte bands (sorted along the dominant migration direction).
+fn compute_band_resolutions(species: &[SpeciesResult], ep: &Electrophoresis) -> (Vec<BandResolution>, Option<f64>) {
+    let mut indices: Vec<usize> = ep
+        .species
+        .iter()
+        .enumerate()
+        .filter(|(i, sp)| sp.initial.is_localized() && species.get(*i).and_then(|r| r.mass_history.last()).is_some_and(|&m| m > 1.0e-18))
+        .map(|(i, _)| i)
+        .collect();
+    if indices.len() < 2 {
+        return (Vec::new(), None);
+    }
+    // Dominant migration axis (unit vector of mean displacement across localized bands, fallback X).
+    let mut mean_disp = [0.0; 3];
+    for &idx in &indices {
+        if let Some(sr) = species.get(idx) {
+            let c0 = sr.centroid_history.first().copied().unwrap_or([0.0; 3]);
+            let c1 = sr.centroid_history.last().copied().unwrap_or([0.0; 3]);
+            for k in 0..3 {
+                mean_disp[k] += c1[k] - c0[k];
+            }
+        }
+    }
+    let norm = (mean_disp[0] * mean_disp[0] + mean_disp[1] * mean_disp[1] + mean_disp[2] * mean_disp[2]).sqrt();
+    let axis = if norm > 1.0e-12 { [mean_disp[0] / norm, mean_disp[1] / norm, mean_disp[2] / norm] } else { [1.0, 0.0, 0.0] };
+    indices.sort_by(|&a, &b| {
+        let proj = |i: usize| {
+            let c = species.get(i).and_then(|r| r.centroid_history.last()).copied().unwrap_or([0.0; 3]);
+            c[0] * axis[0] + c[1] * axis[1] + c[2] * axis[2]
+        };
+        proj(a).total_cmp(&proj(b)).then_with(|| a.cmp(&b))
+    });
+
+    let mut pairs = Vec::with_capacity(indices.len().saturating_sub(1));
+    let mut min_rs = f64::INFINITY;
+    for w in indices.windows(2) {
+        let (Some(&ia), Some(&ib)) = (w.first(), w.get(1)) else { continue };
+        let (Some(sa), Some(sb)) = (species.get(ia), species.get(ib)) else { continue };
+        let ca = sa.centroid_history.last().copied().unwrap_or([0.0; 3]);
+        let cb = sb.centroid_history.last().copied().unwrap_or([0.0; 3]);
+        let d = [cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]];
+        let sep = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let u = if sep > 1.0e-12 { [d[0] / sep, d[1] / sep, d[2] / sep] } else { axis };
+        let sp_a = sa.spread_history.last().copied().unwrap_or([0.0; 3]);
+        let sp_b = sb.spread_history.last().copied().unwrap_or([0.0; 3]);
+        let sig_a = ((u[0] * sp_a[0]).powi(2) + (u[1] * sp_a[1]).powi(2) + (u[2] * sp_a[2]).powi(2)).sqrt();
+        let sig_b = ((u[0] * sp_b[0]).powi(2) + (u[1] * sp_b[1]).powi(2) + (u[2] * sp_b[2]).powi(2)).sqrt();
+        let denom = 2.0 * (sig_a + sig_b);
+        let rs = if denom > 0.0 { sep / denom } else { 0.0 };
+        if rs < min_rs {
+            min_rs = rs;
+        }
+        pairs.push(BandResolution { species_a: sa.name.clone(), species_b: sb.name.clone(), separation: sep, resolution: rs });
+    }
+    let min_res = if min_rs.is_finite() { Some(min_rs) } else { None };
+    (pairs, min_res)
+}
+
+/// Deterministic Dijkstra geodesic distance (m) along mesh element edges from every node of `set`.
+fn geodesic_distances_from_set(mesh: &ElectricMesh, resolved: &Resolved, set_name: &str) -> Result<Vec<f64>> {
+    let rset = resolved.sets.get(set_name).ok_or_else(|| Error::Invalid(format!("initial concentration references unresolved set `{set_name}`")))?;
+    let n = mesh.labels.len();
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for el in &mesh.elements {
+        for (a_pos, &u) in el.nodes.iter().enumerate() {
+            let Some(pu) = mesh.xyz.get(u) else { continue };
+            for &v in el.nodes.iter().skip(a_pos + 1) {
+                let Some(pv) = mesh.xyz.get(v) else { continue };
+                let dx = pv[0] - pu[0];
+                let dy = pv[1] - pu[1];
+                let dz = pv[2] - pu[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if let Some(list) = adj.get_mut(u) {
+                    list.push((v, len));
+                }
+                if let Some(list) = adj.get_mut(v) {
+                    list.push((u, len));
+                }
+            }
+        }
+    }
+    for list in &mut adj {
+        list.sort_by_key(|&(v, _)| v);
+        list.dedup_by_key(|(v, _)| *v);
+    }
+
+    let mut dist = vec![f64::INFINITY; n];
+    let mut heap: BinaryHeap<(Reverse<u64>, usize)> = BinaryHeap::new();
+    let mut seed_count = 0usize;
+    for &label in &rset.nodes {
+        if let Some(idx) = mesh.layout.node(label)
+            && let Some(slot) = dist.get_mut(idx)
+            && *slot > 0.0
+        {
+            *slot = 0.0;
+            heap.push((Reverse(0.0f64.to_bits()), idx));
+            seed_count += 1;
+        }
+    }
+    if seed_count == 0 {
+        return Err(Error::Invalid(format!("set `{set_name}` has no meshed nodes for geodesic distance initial condition")));
+    }
+
+    while let Some((Reverse(d_bits), u)) = heap.pop() {
+        let d_u = f64::from_bits(d_bits);
+        if d_u > dist.get(u).copied().unwrap_or(f64::INFINITY) {
+            continue;
+        }
+        if let Some(neighbors) = adj.get(u) {
+            for &(v, w) in neighbors {
+                let cand = d_u + w;
+                if let Some(slot) = dist.get_mut(v)
+                    && cand < *slot
+                {
+                    *slot = cand;
+                    heap.push((Reverse(cand.to_bits()), v));
+                }
+            }
+        }
+    }
+    Ok(dist)
+}
+
+/// Normalize nodal potential `φ` to `[0, 1]`. Returns `None` if potential is uniform or empty.
+fn normalized_potential(phi: &[f64]) -> Option<Vec<f64>> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in phi {
+        if v < lo {
+            lo = v;
+        }
+        if v > hi {
+            hi = v;
+        }
+    }
+    let span = hi - lo;
+    if !(span > 0.0 && span.is_finite()) {
+        return None;
+    }
+    Some(phi.iter().map(|&v| ((v - lo) / span).clamp(0.0, 1.0)).collect())
+}
+
+/// Evaluate a species' initial concentration across all mesh nodes, supporting all Cartesian,
+/// set-based, geodesic-distance, and normalized-potential distributions.
+fn evaluate_species_initial(
+    mesh: &ElectricMesh,
+    resolved: &Resolved,
+    sp: &Species,
+    dist_cache: &mut BTreeMap<String, Vec<f64>>,
+    phi_norm: Option<&[f64]>,
+) -> Result<Vec<f64>> {
+    let set_nodes: BTreeSet<u32> = match &sp.initial {
+        InitialConcentration::Set { set, .. } => resolved.sets.get(set).map(|s| s.nodes.iter().copied().collect()).unwrap_or_default(),
+        _ => BTreeSet::new(),
+    };
+    let dist_key: Option<&str> = match &sp.initial {
+        InitialConcentration::DistanceBand { set, .. } | InitialConcentration::DistanceInterface { set, .. } => Some(set.as_str()),
+        _ => None,
+    };
+    if let Some(key) = dist_key
+        && !dist_cache.contains_key(key)
+    {
+        let d = geodesic_distances_from_set(mesh, resolved, key)?;
+        dist_cache.insert(key.to_string(), d);
+    }
+    if matches!(sp.initial, InitialConcentration::PotentialBand { .. } | InitialConcentration::PotentialInterface { .. }) && phi_norm.is_none() {
+        return Err(Error::Invalid(format!(
+            "species `{}` uses a potential-referenced initial condition, which requires a non-uniform electric potential difference",
+            sp.name
+        )));
+    }
+    let dists = dist_key.and_then(|k| dist_cache.get(k));
+    let mut out = Vec::with_capacity(mesh.labels.len());
+    for (idx, (label, &x)) in mesh.labels.iter().zip(&mesh.xyz).enumerate() {
+        let d = dists.and_then(|v| v.get(idx).copied());
+        let p = phi_norm.and_then(|v| v.get(idx).copied());
+        out.push(sp.initial.evaluate_with_field(x, set_nodes.contains(label), d, p));
+    }
+    Ok(out)
+}
+
+/// Virtual detector accumulator for time-resolved electropherogram traces and temporal moments.
+struct DetectorTracker {
+    names: Vec<String>,
+    node_sets: Vec<Vec<usize>>,
+    species_names: Vec<String>,
+    localized: Vec<bool>,
+    // Indexed [det][species].
+    signals: Vec<Vec<Vec<f64>>>,
+    m0: Vec<Vec<f64>>,
+    m1: Vec<Vec<f64>>,
+    m2: Vec<Vec<f64>>,
+    peak_val: Vec<Vec<f64>>,
+    peak_time: Vec<Vec<Option<f64>>>,
+    prev_val: Vec<Vec<f64>>,
+    prev_time: Option<f64>,
+}
+
+impl DetectorTracker {
+    fn new(detectors: &[Detector], species: &[Species], mesh: &ElectricMesh, resolved: &Resolved, n_frames: usize) -> Result<Self> {
+        let mut names = Vec::with_capacity(detectors.len());
+        let mut node_sets = Vec::with_capacity(detectors.len());
+        for det in detectors {
+            let nodes: Vec<usize> = match &det.kind {
+                DetectorKind::Point { position } => {
+                    let mut best = 0usize;
+                    let mut best_d2 = f64::INFINITY;
+                    for (i, x) in mesh.xyz.iter().enumerate() {
+                        let d2 = (x[0] - position[0]).powi(2) + (x[1] - position[1]).powi(2) + (x[2] - position[2]).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = i;
+                        }
+                    }
+                    vec![best]
+                }
+                DetectorKind::Set { set } => {
+                    let rset =
+                        resolved.sets.get(set).ok_or_else(|| Error::Invalid(format!("detector `{}`: set `{set}` is not resolved", det.name)))?;
+                    let idxs: Vec<usize> = rset.nodes.iter().filter_map(|l| mesh.layout.node(*l)).collect();
+                    if idxs.is_empty() {
+                        return Err(Error::Invalid(format!("detector `{}`: set `{set}` has no meshed nodes", det.name)));
+                    }
+                    idxs
+                }
+                DetectorKind::Plane { axis, position, half_width } => {
+                    let ax = usize::from(*axis);
+                    let mut min_c = f64::INFINITY;
+                    let mut max_c = f64::NEG_INFINITY;
+                    let mut min_d = f64::INFINITY;
+                    for x in &mesh.xyz {
+                        let c = x.get(ax).copied().unwrap_or(0.0);
+                        min_c = min_c.min(c);
+                        max_c = max_c.max(c);
+                        min_d = min_d.min((c - *position).abs());
+                    }
+                    let tol = if *half_width > 0.0 { *half_width } else { min_d + 1.0e-6 * (max_c - min_c).max(1.0e-9) };
+                    let mut idxs: Vec<usize> = mesh
+                        .xyz
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, x)| (x.get(ax).copied().unwrap_or(0.0) - *position).abs() <= tol)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if idxs.is_empty() {
+                        let tol2 = min_d + 1.0e-6 * (max_c - min_c).max(1.0e-9);
+                        idxs = mesh
+                            .xyz
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, x)| (x.get(ax).copied().unwrap_or(0.0) - *position).abs() <= tol2)
+                            .map(|(i, _)| i)
+                            .collect();
+                    }
+                    idxs
+                }
+            };
+            names.push(det.name.clone());
+            node_sets.push(nodes);
+        }
+        let nd = names.len();
+        let ns = species.len();
+        Ok(Self {
+            names,
+            node_sets,
+            species_names: species.iter().map(|s| s.name.clone()).collect(),
+            localized: species.iter().map(|s| s.initial.is_localized()).collect(),
+            signals: vec![vec![Vec::with_capacity(n_frames); ns]; nd],
+            m0: vec![vec![0.0; ns]; nd],
+            m1: vec![vec![0.0; ns]; nd],
+            m2: vec![vec![0.0; ns]; nd],
+            peak_val: vec![vec![0.0; ns]; nd],
+            peak_time: vec![vec![None; ns]; nd],
+            prev_val: vec![vec![0.0; ns]; nd],
+            prev_time: None,
+        })
+    }
+
+    fn sample_one(nodes: &[usize], c: &[f64]) -> f64 {
+        if nodes.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = nodes.iter().map(|&i| c.get(i).copied().unwrap_or(0.0)).sum();
+        sum / nodes.len() as f64
+    }
+
+    /// Record a time point for one species (used in Tier 1 where species solve one at a time).
+    fn sample_species(&mut self, sp_idx: usize, t: f64, c: &[f64], record_frame: bool, reset_time: bool) {
+        if self.names.is_empty() {
+            return;
+        }
+        let t_prev = if reset_time { None } else { self.prev_time };
+        for d in 0..self.names.len() {
+            let val = self.node_sets.get(d).map_or(0.0, |nodes| Self::sample_one(nodes, c)).max(0.0);
+            if let Some(tp) = t_prev {
+                let dt = (t - tp).max(0.0);
+                let vp = self.prev_val.get(d).and_then(|v| v.get(sp_idx)).copied().unwrap_or(0.0);
+                if let Some(s) = self.m0.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                    *s += 0.5 * dt * (vp + val);
+                }
+                if let Some(s) = self.m1.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                    *s += 0.5 * dt * (tp * vp + t * val);
+                }
+                if let Some(s) = self.m2.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                    *s += 0.5 * dt * (tp * tp * vp + t * t * val);
+                }
+            }
+            if let Some(slot) = self.prev_val.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                *slot = val;
+            }
+            if let Some(pv) = self.peak_val.get_mut(d).and_then(|v| v.get_mut(sp_idx))
+                && val > *pv
+            {
+                *pv = val;
+                if let Some(pt) = self.peak_time.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                    *pt = Some(t);
+                }
+            }
+            if record_frame && let Some(sig) = self.signals.get_mut(d).and_then(|v| v.get_mut(sp_idx)) {
+                sig.push(val);
+            }
+        }
+        self.prev_time = Some(t);
+    }
+
+    /// Record a time point for all species together (used in Tier 2 coupled solves).
+    fn sample_all(&mut self, t: f64, c_all: &[Vec<f64>], record_frame: bool) {
+        if self.names.is_empty() {
+            return;
+        }
+        let t_prev = self.prev_time;
+        for d in 0..self.names.len() {
+            let nodes = self.node_sets.get(d).map(Vec::as_slice).unwrap_or_default();
+            for s in 0..self.species_names.len() {
+                let c = c_all.get(s).map(Vec::as_slice).unwrap_or_default();
+                let val = Self::sample_one(nodes, c).max(0.0);
+                if let Some(tp) = t_prev {
+                    let dt = (t - tp).max(0.0);
+                    let vp = self.prev_val.get(d).and_then(|v| v.get(s)).copied().unwrap_or(0.0);
+                    if let Some(slot) = self.m0.get_mut(d).and_then(|v| v.get_mut(s)) {
+                        *slot += 0.5 * dt * (vp + val);
+                    }
+                    if let Some(slot) = self.m1.get_mut(d).and_then(|v| v.get_mut(s)) {
+                        *slot += 0.5 * dt * (tp * vp + t * val);
+                    }
+                    if let Some(slot) = self.m2.get_mut(d).and_then(|v| v.get_mut(s)) {
+                        *slot += 0.5 * dt * (tp * tp * vp + t * t * val);
+                    }
+                }
+                if let Some(slot) = self.prev_val.get_mut(d).and_then(|v| v.get_mut(s)) {
+                    *slot = val;
+                }
+                if let Some(pv) = self.peak_val.get_mut(d).and_then(|v| v.get_mut(s))
+                    && val > *pv
+                {
+                    *pv = val;
+                    if let Some(pt) = self.peak_time.get_mut(d).and_then(|v| v.get_mut(s)) {
+                        *pt = Some(t);
+                    }
+                }
+                if record_frame && let Some(sig) = self.signals.get_mut(d).and_then(|v| v.get_mut(s)) {
+                    sig.push(val);
+                }
+            }
+        }
+        self.prev_time = Some(t);
+    }
+
+    fn finish(self) -> Vec<DetectorTrace> {
+        let mut out = Vec::with_capacity(self.names.len());
+        for (d, name) in self.names.into_iter().enumerate() {
+            let mut sp_traces = Vec::with_capacity(self.species_names.len());
+            for (s, sp_name) in self.species_names.iter().enumerate() {
+                let signal = self.signals.get(d).and_then(|v| v.get(s)).cloned().unwrap_or_default();
+                let m0 = self.m0.get(d).and_then(|v| v.get(s)).copied().unwrap_or(0.0);
+                let m1 = self.m1.get(d).and_then(|v| v.get(s)).copied().unwrap_or(0.0);
+                let m2 = self.m2.get(d).and_then(|v| v.get(s)).copied().unwrap_or(0.0);
+                let (retention_time, temporal_spread) = if m0 > 1.0e-18 {
+                    let tr = m1 / m0;
+                    let var = (m2 / m0 - tr * tr).max(0.0);
+                    (Some(tr), Some(var.sqrt()))
+                } else {
+                    (None, None)
+                };
+                let peak_signal = self.peak_val.get(d).and_then(|v| v.get(s)).copied().unwrap_or(0.0);
+                let peak_time = self.peak_time.get(d).and_then(|v| v.get(s)).copied().flatten();
+                sp_traces.push(DetectorSpeciesTrace { name: sp_name.clone(), signal, retention_time, temporal_spread, peak_signal, peak_time });
+            }
+            // Pairwise temporal resolution across localized bands with valid retention times.
+            let mut detected: Vec<usize> = sp_traces
+                .iter()
+                .enumerate()
+                .filter(|&(i, tr)| self.localized.get(i).copied().unwrap_or(false) && tr.retention_time.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            detected.sort_by(|&a, &b| {
+                let ta = sp_traces.get(a).and_then(|t| t.retention_time).unwrap_or(0.0);
+                let tb = sp_traces.get(b).and_then(|t| t.retention_time).unwrap_or(0.0);
+                ta.total_cmp(&tb).then_with(|| a.cmp(&b))
+            });
+            let mut temporal_resolutions = Vec::new();
+            for w in detected.windows(2) {
+                let (Some(&ia), Some(&ib)) = (w.first(), w.get(1)) else { continue };
+                let (Some(ta), Some(tb)) = (sp_traces.get(ia), sp_traces.get(ib)) else { continue };
+                if let (Some(tra), Some(trb), Some(sa), Some(sb)) = (ta.retention_time, tb.retention_time, ta.temporal_spread, tb.temporal_spread) {
+                    let denom = 2.0 * (sa + sb);
+                    let rs = if denom > 0.0 { (trb - tra).abs() / denom } else { 0.0 };
+                    temporal_resolutions.push(TemporalResolution { species_a: ta.name.clone(), species_b: tb.name.clone(), resolution: rs });
+                }
+            }
+            out.push(DetectorTrace { name, species: sp_traces, temporal_resolutions });
+        }
+        out
+    }
+}
+
+/// Pre-factored SPD thermal system for Tier 2c electro-thermal Joule heating coupling.
+struct ThermalSystem {
+    eqs: Reduction,
+    lhs: Csr<f64>,
+    rhs_mat: Option<Csr<f64>>,
+    factor: Option<Factor>,
+    base_rhs: Vec<f64>,
+    prescribed: Vec<Option<f64>>,
+    transient: bool,
+    dt: f64,
+    theta: f64,
+}
+
+impl ThermalSystem {
+    fn build(
+        model: &Model,
+        resolved: &Resolved,
+        mesh: &ElectricMesh,
+        graph: &NodeGraph,
+        order: &[usize],
+        step: &Step,
+        tc: ThermalCoupling,
+        dt: f64,
+        theta: f64,
+        is_transient_ep: bool,
+        limits: &Limits,
+    ) -> Result<Self> {
+        let t_layout = DofLayout::uniform(mesh.labels.iter().copied(), DofSet::TEMPERATURE);
+        let n_nodes = mesh.labels.len();
+        let transient = is_transient_ep && tc.transient_heat && dt > 0.0;
+        let mut k_t = graph.zero_matrix(&t_layout);
+        let mut c_t = if transient { Some(graph.zero_matrix(&t_layout)) } else { None };
+        let mut base_rhs = vec![0.0; n_nodes];
+
+        for el in &mesh.elements {
+            let kernel = el.kernel()?;
+            let ke = kernel.conduction(el.thermal_k).map_err(|e| Error::element(el.label, e))?;
+            add_block(&mut k_t, &t_layout, &el.nodes, DofSet::TEMPERATURE, &ke.data)?;
+            if let Some(c_mat) = c_t.as_mut() {
+                if !(el.thermal_rho_cp > 0.0 && el.thermal_rho_cp.is_finite()) {
+                    return Err(Error::Invalid(format!(
+                        "element {}: transient thermal_coupling requires positive material density and specific_heat",
+                        el.label
+                    )));
+                }
+                let mut me = kernel.mass().map_err(|e| Error::element(el.label, e))?;
+                for v in &mut me.data {
+                    *v *= el.thermal_rho_cp;
+                }
+                add_block(c_mat, &t_layout, &el.nodes, DofSet::TEMPERATURE, &me.data)?;
+            }
+        }
+
+        // Thermal loads: Convection (Robin film + sink RHS), SurfaceFlux, HeatSource.
+        for name in &step.loads {
+            let Some(load) = model.load(name) else { continue };
+            match load {
+                Load::Convection { set, film, sink } => {
+                    let rset = resolved.sets.get(set).ok_or_else(|| Error::Invalid(format!("load `{name}`: set `{set}` is not resolved")))?;
+                    if mesh.dim == 3 {
+                        if rset.faces.is_empty() {
+                            return Err(Error::Invalid(format!("load `{name}`: set `{set}` has no element faces")));
+                        }
+                        for fc in &rset.faces {
+                            let labels = model
+                                .face_nodes(*fc)
+                                .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} face {} is missing", fc.element, fc.face)))?;
+                            let idx: Vec<usize> = labels.iter().map(|l| mesh.node_of(&format!("load `{name}`"), *l)).collect::<Result<_>>()?;
+                            let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|&i| mesh.xyz.get(i).copied()).collect();
+                            let h_mat = face_film(&xyz, *film).map_err(|e| Error::element(fc.element, e))?;
+                            add_block(&mut k_t, &t_layout, &idx, DofSet::TEMPERATURE, &h_mat.data)?;
+                            let w = boundary_face_weights(&xyz).map_err(|e| Error::element(fc.element, e))?;
+                            for (&i, &wi) in idx.iter().zip(&w) {
+                                if let Some(slot) = base_rhs.get_mut(i) {
+                                    *slot += wi * film * sink;
+                                }
+                            }
+                        }
+                    } else {
+                        let edges = resolved.planar_edges(set);
+                        if edges.is_empty() {
+                            return Err(Error::Invalid(format!("load `{name}`: set `{set}` has no 2D boundary edges")));
+                        }
+                        for ed in &edges {
+                            let labels = model
+                                .edge_nodes(*ed)
+                                .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} edge {} is missing", ed.element, ed.edge)))?;
+                            let idx: Vec<usize> = labels.iter().map(|l| mesh.node_of(&format!("load `{name}`"), *l)).collect::<Result<_>>()?;
+                            let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|&i| mesh.xyz.get(i).copied()).collect();
+                            let h_mat = edge_film(&xyz, mesh.default_thickness, *film).map_err(|e| Error::element(ed.element, e))?;
+                            add_block(&mut k_t, &t_layout, &idx, DofSet::TEMPERATURE, &h_mat.data)?;
+                            let w = edge_weights(&xyz, mesh.default_thickness).map_err(|e| Error::element(ed.element, e))?;
+                            for (&i, &wi) in idx.iter().zip(&w) {
+                                if let Some(slot) = base_rhs.get_mut(i) {
+                                    *slot += wi * film * sink;
+                                }
+                            }
+                        }
+                    }
+                }
+                Load::SurfaceFlux { set, flux } => {
+                    add_boundary_flux(model, resolved, mesh, name, set, *flux, &mut base_rhs)?;
+                }
+                Load::HeatSource { set, power } => {
+                    let rset = resolved.sets.get(set).ok_or_else(|| Error::Invalid(format!("load `{name}`: set `{set}` is not resolved")))?;
+                    let el_set: BTreeSet<u32> = rset.elements.iter().copied().collect();
+                    for el in &mesh.elements {
+                        if !el_set.contains(&el.label) {
+                            continue;
+                        }
+                        let w = el.kernel()?.nodal_weights().map_err(|e| Error::element(el.label, e))?;
+                        for (&i, &wi) in el.nodes.iter().zip(&w) {
+                            if let Some(slot) = base_rhs.get_mut(i) {
+                                *slot += wi * power;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Temperature Dirichlet BCs.
+        let mut prescribed = vec![None; n_nodes];
+        for name in &step.boundary_conditions {
+            let Some(bc) = model.boundary_condition(name) else { continue };
+            let Some(t_val) = bc.value(TEMPERATURE_DOF) else { continue };
+            for &label in resolved.target_nodes(bc.target()) {
+                let Some(n) = t_layout.node(label) else { continue };
+                hold(prescribed.get_mut(n), t_val, |old| {
+                    format!("node {label} is held at both {old} K and {t_val} K (boundary condition `{name}` and another)")
+                })?;
+            }
+        }
+
+        let (lhs, rhs_mat) = if let Some(c_mat) = c_t {
+            let l = c_mat.add_scaled(theta * dt, &k_t)?;
+            let r = c_mat.add_scaled(-(1.0 - theta) * dt, &k_t)?;
+            (l, Some(r))
+        } else {
+            (k_t, None)
+        };
+
+        let budget = Budget { max_bytes: limits.max_factor_entries.saturating_mul(8), pattern_entries: graph.entries(&t_layout), matrices: 1 };
+        let fixed_copy = prescribed.clone();
+        let eqs = Reduction::new(&t_layout, std::iter::empty(), order, &[], |_| Ok(fixed_copy), budget)?;
+        let factor = if eqs.neq() == 0 {
+            None
+        } else {
+            let [kff] = eqs.reduce([&lhs])?;
+            let chol = Factor::new(&UpperColumns::from_symmetric(&kff), limits.max_factor_entries).map_err(|e| match e {
+                FactorError::TooLarge { entries, limit } => Error::factor_limit(entries, limit),
+                FactorError::OutOfMemory { entries } => Error::Limit(format!("not enough memory for thermal factorization ({entries} entries)")),
+                FactorError::Internal(what) => Error::Internal(what),
+                FactorError::Cancelled => Error::Model(fieldcraft_model::Error::Cancelled),
+                FactorError::NotPositiveDefinite { .. } | FactorError::Singular { .. } => {
+                    Error::Singular("thermal coupling system is singular: add a temperature BC or convection cooling load".into())
+                }
+            })?;
+            Some(chol)
+        };
+
+        Ok(Self { eqs, lhs, rhs_mat, factor, base_rhs, prescribed, transient, dt, theta })
+    }
+
+    /// Assemble volumetric Joule heating source `f_q = ∫ N σ |∇φ|² dΩ` across all elements.
+    fn joule_rhs(mesh: &ElectricMesh, sigma: &[f64], phi: &[f64]) -> Result<Vec<f64>> {
+        let mut f_q = vec![0.0; mesh.labels.len()];
+        for el in &mesh.elements {
+            let el_sigma: Vec<f64> = el.nodes.iter().map(|&i| sigma.get(i).copied().unwrap_or(0.0)).collect();
+            let el_phi: Vec<f64> = el.nodes.iter().map(|&i| phi.get(i).copied().unwrap_or(0.0)).collect();
+            let fq_el = el.kernel()?.joule_source_nodal(&el_sigma, &el_phi).map_err(|e| Error::element(el.label, e))?;
+            for (&i, &v) in el.nodes.iter().zip(&fq_el) {
+                if let Some(slot) = f_q.get_mut(i) {
+                    *slot += v;
+                }
+            }
+        }
+        Ok(f_q)
+    }
+
+    fn solve(&self, t_prev: &[f64], f_q_prev: &[f64], f_q_cur: &[f64]) -> Result<Vec<f64>> {
+        let Some(chol) = &self.factor else {
+            return Ok(self.prescribed.iter().map(|v| v.unwrap_or(0.0)).collect());
+        };
+        let n = self.base_rhs.len();
+        let mut rhs = vec![0.0; n];
+        if self.transient
+            && let Some(r_mat) = &self.rhs_mat
+        {
+            r_mat.mul(t_prev, &mut rhs);
+            for (((r, &b), &qp), &qc) in rhs.iter_mut().zip(&self.base_rhs).zip(f_q_prev).zip(f_q_cur) {
+                *r += self.dt * (b + self.theta * qc + (1.0 - self.theta) * qp);
+            }
+        } else {
+            for ((r, &b), &qc) in rhs.iter_mut().zip(&self.base_rhs).zip(f_q_cur) {
+                *r = b + qc;
+            }
+        }
+        let mut q = self.eqs.rhs(&rhs, &self.lhs);
+        chol.solve(&mut q)?;
+        let t_sol = self.eqs.expand(&q, true);
+        if t_sol.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Singular("coupled Joule heating temperature solution is not finite".into()));
+        }
+        Ok(t_sol)
+    }
+}
+
+/// Fast pre-solve preview of an electrophoresis step's `t = 0` initial state: evaluates all
+/// species initial concentrations (including geodesic-distance and normalized-potential plugs and
+/// LE/TE interfaces), initial electric potential, and (for Tier 2) initial pH, ionic conductivity,
+/// and temperature without running any transport time increments.
+pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits: &Limits) -> Result<ElectrophoresisResult> {
+    let resolved = model.resolve()?;
+    let step = find_step(model, step, "electrophoresis", |p| matches!(p, Procedure::Electrophoresis(_)))?;
+    let Procedure::Electrophoresis(ep) = &step.procedure else {
+        return Err(Error::Internal("expected electrophoresis procedure".into()));
+    };
+    let require_electric = matches!(
+        ep.coupling,
+        CouplingMode::Dilute
+            | CouplingMode::Electroneutral { background_conductivity: true, .. }
+            | CouplingMode::BufferEquilibrium { background_conductivity: true, .. }
+    );
+    let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, require_electric, false)?;
+    let warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).collect();
+    let n_nodes = mesh.labels.len();
+    let weights = mesh.nodal_weights()?;
+
+    // Quick initial Laplace electric potential (uses material conductivity if present, else unit σ = 1).
+    let (electric, _) = if require_electric {
+        solve_electric_on(model, &resolved, &mesh, step, limits, &warnings)?
+    } else {
+        let mut unit_mesh = ElectricMesh {
+            labels: mesh.labels.clone(),
+            xyz: mesh.xyz.clone(),
+            elements: mesh.elements.clone(),
+            layout: mesh.layout.clone(),
+            dim: mesh.dim,
+            default_thickness: mesh.default_thickness,
+        };
+        for el in &mut unit_mesh.elements {
+            el.conductivity = [1.0, 1.0, 1.0];
+        }
+        solve_electric_on(model, &resolved, &unit_mesh, step, limits, &warnings)?
+    };
+    let phi_norm = normalized_potential(&electric.potential);
+    let mut dist_cache = BTreeMap::new();
+    let mut c0_all = Vec::with_capacity(ep.species.len());
+    for sp in &ep.species {
+        let mut c0 = evaluate_species_initial(&mesh, &resolved, sp, &mut dist_cache, phi_norm.as_deref())?;
+        for name in &step.boundary_conditions {
+            let Some(bc) = model.boundary_condition(name) else { continue };
+            let BoundaryCondition::Concentration { target, species, value } = bc else { continue };
+            if species != &sp.name {
+                continue;
+            }
+            let scale = model.amplitude_of_boundary_condition(name).map_or(1.0, |a| a.value(0.0));
+            for &label in resolved.target_nodes(target) {
+                if let Some(n) = mesh.layout.node(label)
+                    && let Some(slot) = c0.get_mut(n)
+                {
+                    *slot = *value * scale;
+                }
+            }
+        }
+        c0_all.push(c0);
+    }
+
+    let mut ph_frames = Vec::new();
+    let mut conductivity_frames = Vec::new();
+    if matches!(ep.coupling, CouplingMode::BufferEquilibrium { .. } | CouplingMode::Electroneutral { .. }) {
+        let buffer_eq = matches!(ep.coupling, CouplingMode::BufferEquilibrium { .. });
+        let mut ph_vec = vec![7.0; n_nodes];
+        let mut sig_vec = vec![MIN_IONIC_CONDUCTIVITY; n_nodes];
+        let mut ph_buf = Vec::with_capacity(ep.species.len());
+        for n in 0..n_nodes {
+            let ph_n = if buffer_eq {
+                ph_buf.clear();
+                for (s, sp) in ep.species.iter().enumerate() {
+                    let c_val = c0_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                    ph_buf.push((sp.valence, sp.acid_base, c_val));
+                }
+                let solved = solve_local_ph(&ph_buf, 7.0);
+                if let Some(slot) = ph_vec.get_mut(n) {
+                    *slot = solved;
+                }
+                solved
+            } else {
+                7.0
+            };
+            let mut sig = 0.0;
+            for (s, sp) in ep.species.iter().enumerate() {
+                let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
+                let c_val = c0_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                let mu = sp.mobility.evaluate(0.0) * a;
+                sig += FARADAY * (sp.valence * a * mu).abs() * c_val;
+            }
+            if buffer_eq {
+                let (h, oh) = water_ions(ph_n);
+                sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
+            }
+            if let Some(slot) = sig_vec.get_mut(n) {
+                *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
+            }
+        }
+        conductivity_frames.push(sig_vec);
+        if buffer_eq {
+            ph_frames.push(ph_vec);
+        }
+    }
+    let temperature_frames = ep.thermal_coupling.map(|tc| vec![vec![tc.initial_temperature; n_nodes]]).unwrap_or_default();
+
+    let species_results: Vec<SpeciesResult> = ep
+        .species
+        .iter()
+        .zip(c0_all)
+        .map(|(sp, c0)| build_species_result(sp.name.clone(), vec![c0], vec![0.0], 0.0, 0, &mesh.xyz, &weights))
+        .collect();
+    let (resolutions, min_resolution) = compute_band_resolutions(&species_results, ep);
+
+    Ok(ElectrophoresisResult {
+        step: step.name.clone(),
+        nodes: mesh.labels,
+        electric,
+        times: vec![0.0],
+        species: species_results,
+        warnings,
+        potential_frames: Vec::new(),
+        conductivity_frames,
+        ph_frames,
+        picard_iterations: 0,
+        resolutions,
+        min_resolution,
+        detectors: Vec::new(),
+        temperature_frames,
+        max_temperature_rise: 0.0,
+    })
 }
 
 fn frame_schedule(ep: &Electrophoresis, n_nodes: usize) -> (usize, f64, f64, Vec<usize>, Vec<f64>) {
@@ -854,10 +1745,11 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             | CouplingMode::Electroneutral { background_conductivity: true, .. }
             | CouplingMode::BufferEquilibrium { background_conductivity: true, .. }
     );
-    let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, require_electric)?;
+    let require_thermal = ep.thermal_coupling.is_some();
+    let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, require_electric, require_thermal)?;
     let warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).collect();
 
-    if !matches!(ep.coupling, CouplingMode::Dilute) {
+    if !matches!(ep.coupling, CouplingMode::Dilute) || ep.thermal_coupling.is_some() {
         return solve_electrophoresis_coupled(model, &resolved, &mesh, step, ep, limits, warnings);
     }
 
@@ -867,12 +1759,15 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
     let n_nodes = mesh.labels.len();
     let transport_layout = DofLayout::uniform(mesh.labels.iter().copied(), DofSet::CONCENTRATION);
     let (n_increments, dt, theta, frame_indices, times) = frame_schedule(ep, n_nodes);
+    let phi_norm = normalized_potential(&electric.potential);
+    let mut dist_cache: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut detector_tracker = DetectorTracker::new(&ep.detectors, &ep.species, &mesh, &resolved, frame_indices.len())?;
 
     // 2. Solve drift–diffusion for each species.
     let mut species_results = Vec::with_capacity(ep.species.len());
     let gmres_opts = GmresOptions::default();
 
-    for sp in &ep.species {
+    for (sp_idx, sp) in ep.species.iter().enumerate() {
         fieldcraft_model::progress::check().map_err(Error::Model)?;
         let (mut m_mat, mut a_mat) = (graph.zero_matrix(&transport_layout), graph.zero_matrix(&transport_layout));
         for e in &mesh.elements {
@@ -952,14 +1847,11 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
                 free_sys.expand(&x_f, &prescribed)
             };
             eluted_flux_history.push(dot_slice(&outflow_w, &c_sol));
+            detector_tracker.sample_species(sp_idx, 0.0, &c_sol, true, true);
             vec![c_sol]
         } else {
             // Transient θ-method: (M + θ Δt A) c^{n+1} = (M − (1 − θ) Δt A) c^n + Δt f.
-            let set_nodes: BTreeSet<u32> = match &sp.initial {
-                InitialConcentration::Set { set, .. } => resolved.sets.get(set).map(|s| s.nodes.iter().copied().collect()).unwrap_or_default(),
-                _ => BTreeSet::new(),
-            };
-            let mut c: Vec<f64> = mesh.labels.iter().zip(&mesh.xyz).map(|(label, &x)| sp.initial.evaluate(x, set_nodes.contains(label))).collect();
+            let mut c = evaluate_species_initial(&mesh, &resolved, sp, &mut dist_cache, phi_norm.as_deref())?;
             // Enforce t = 0 prescribed values on initial state.
             let mut cur_prescribed = prescribed.clone();
             for &(idx, amp, base) in &bc_amplitudes {
@@ -983,7 +1875,9 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             let mut recorded = Vec::with_capacity(frame_indices.len());
             let mut next_frame = 0usize;
             let mut flux_prev = dot_slice(&outflow_w, &c);
-            if frame_indices.first() == Some(&0) {
+            let rec0 = frame_indices.first() == Some(&0);
+            detector_tracker.sample_species(sp_idx, 0.0, &c, rec0, true);
+            if rec0 {
                 recorded.push(c.clone());
                 eluted_flux_history.push(flux_prev);
                 next_frame = 1;
@@ -1029,7 +1923,9 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
                 total_eluted += dt * (theta * flux_next + (1.0 - theta) * flux_prev);
                 flux_prev = flux_next;
 
-                if frame_indices.get(next_frame) == Some(&step_k) {
+                let rec = frame_indices.get(next_frame) == Some(&step_k);
+                detector_tracker.sample_species(sp_idx, t_next, &c, rec, false);
+                if rec {
                     recorded.push(c.clone());
                     eluted_flux_history.push(flux_next);
                     next_frame += 1;
@@ -1040,6 +1936,9 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
 
         species_results.push(build_species_result(sp.name.clone(), frames, eluted_flux_history, total_eluted, total_iters, &mesh.xyz, &weights));
     }
+
+    let (resolutions, min_resolution) = compute_band_resolutions(&species_results, ep);
+    let detectors = detector_tracker.finish();
 
     Ok(ElectrophoresisResult {
         step: step.name.clone(),
@@ -1052,6 +1951,11 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
         conductivity_frames: Vec::new(),
         ph_frames: Vec::new(),
         picard_iterations: 0,
+        resolutions,
+        min_resolution,
+        detectors,
+        temperature_frames: Vec::new(),
+        max_temperature_rise: 0.0,
     })
 }
 
@@ -1073,16 +1977,17 @@ fn solve_electrophoresis_coupled(
     let transport_layout = DofLayout::uniform(mesh.labels.iter().copied(), DofSet::CONCENTRATION);
     let (n_increments, dt, theta, frame_indices, times) = frame_schedule(ep, n_nodes);
 
-    let (counter_ion_idx, buffer_eq, diffusion_potential, use_bg_sigma) = match &ep.coupling {
+    let (dilute_mode, counter_ion_idx, buffer_eq, diffusion_potential, use_bg_sigma) = match &ep.coupling {
+        CouplingMode::Dilute => (true, None, false, false, true),
         CouplingMode::Electroneutral { counter_ion, diffusion_potential, background_conductivity } => {
             let ci = counter_ion.as_deref().and_then(|name| ep.species.iter().position(|s| s.name == name));
-            (ci, false, *diffusion_potential, *background_conductivity)
+            (false, ci, false, *diffusion_potential, *background_conductivity)
         }
         CouplingMode::BufferEquilibrium { diffusion_potential, background_conductivity } => {
-            (None, true, *diffusion_potential, *background_conductivity)
+            (false, None, true, *diffusion_potential, *background_conductivity)
         }
-        CouplingMode::Dilute => return Err(Error::Internal("coupled solver invoked for dilute mode".into())),
     };
+    let thermal_cfg = ep.thermal_coupling;
 
     // Nodal background conductivity (volume-averaged from material.electric when requested).
     let mut bg_sigma = vec![0.0; n_nodes];
@@ -1133,6 +2038,31 @@ fn solve_electrophoresis_coupled(
     let eqs_phi = Reduction::new(&mesh.layout, std::iter::empty(), &order, &[], |_| Ok(fixed_copy), budget)?;
     let free_phi = eqs_phi.neq();
 
+    // Precompute normalized Laplace potential if any species uses a potential-referenced IC.
+    let needs_pot_ic =
+        ep.species.iter().any(|s| matches!(s.initial, InitialConcentration::PotentialBand { .. } | InitialConcentration::PotentialInterface { .. }));
+    let init_phi_norm: Option<Vec<f64>> = if needs_pot_ic {
+        let mut k0 = graph.zero_matrix(&mesh.layout);
+        for el in &mesh.elements {
+            let ke = el.kernel()?.conduction([1.0, 1.0, 1.0]).map_err(|err| Error::element(el.label, err))?;
+            add_block(&mut k0, &mesh.layout, &el.nodes, DofSet::ELECTRIC_POTENTIAL, &ke.data)?;
+        }
+        let phi0 = if free_phi == 0 {
+            electric_prescribed.iter().map(|v| v.unwrap_or(0.0)).collect()
+        } else {
+            let [kff] = eqs_phi.reduce([&k0])?;
+            let chol = Factor::new(&UpperColumns::from_symmetric(&kff), limits.max_factor_entries)
+                .map_err(|e| Error::Singular(format!("initial Laplace solve failed for potential-referenced IC: {e:?}")))?;
+            let mut q = eqs_phi.rhs(&f_curr, &k0);
+            chol.solve(&mut q)?;
+            eqs_phi.expand(&q, true)
+        };
+        normalized_potential(&phi0)
+    } else {
+        None
+    };
+    let mut dist_cache: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+
     // Per-species BCs, loads, outflow targets, and initial concentrations.
     let mut sp_prescribed: Vec<Vec<Option<f64>>> = Vec::with_capacity(n_species);
     let mut sp_bc_amps: Vec<Vec<(usize, &fieldcraft_model::Amplitude, f64)>> = Vec::with_capacity(n_species);
@@ -1178,11 +2108,7 @@ fn solve_electrophoresis_coupled(
             }
         }
         let outflow = collect_outflow_targets(model, resolved, mesh, step, &sp.name)?;
-        let set_nodes: BTreeSet<u32> = match &sp.initial {
-            InitialConcentration::Set { set, .. } => resolved.sets.get(set).map(|s| s.nodes.iter().copied().collect()).unwrap_or_default(),
-            _ => BTreeSet::new(),
-        };
-        let mut c0: Vec<f64> = mesh.labels.iter().zip(&mesh.xyz).map(|(label, &x)| sp.initial.evaluate(x, set_nodes.contains(label))).collect();
+        let mut c0 = evaluate_species_initial(mesh, resolved, sp, &mut dist_cache, init_phi_norm.as_deref())?;
         for &(idx, amp, base) in &bc_amplitudes {
             if let Some(slot) = c0.get_mut(idx) {
                 *slot = base * amp.value(0.0);
@@ -1201,73 +2127,110 @@ fn solve_electrophoresis_coupled(
         c_cur.push(c0);
     }
 
+    // Optional Tier 2c pre-factored thermal system.
+    let thermal_sys = if let Some(tc) = thermal_cfg {
+        Some(ThermalSystem::build(model, resolved, mesh, &graph, &order, step, tc, dt, theta, ep.transient.is_some(), limits)?)
+    } else {
+        None
+    };
+    let mut temp_cur: Vec<f64> = match thermal_cfg {
+        Some(tc) => {
+            let mut t0 = vec![tc.initial_temperature; n_nodes];
+            if let Some(ts) = &thermal_sys {
+                for (ti, &p) in t0.iter_mut().zip(&ts.prescribed) {
+                    if let Some(v) = p {
+                        *ti = v;
+                    }
+                }
+            }
+            t0
+        }
+        None => vec![ep.temperature; n_nodes],
+    };
+    let mut detector_tracker = DetectorTracker::new(&ep.detectors, &ep.species, mesh, resolved, frame_indices.len())?;
+
     let mut ph_cur = vec![7.0; n_nodes];
     let mut nodal_e_mag = vec![0.0; n_nodes];
     let mut nodal_sigma = vec![MIN_IONIC_CONDUCTIVITY; n_nodes];
     let mut nodal_alpha: Vec<Vec<f64>> = vec![vec![1.0; n_nodes]; n_species];
     let mut nodal_z_eff: Vec<Vec<f64>> = ep.species.iter().map(|sp| vec![sp.valence; n_nodes]).collect();
 
-    // Helper: enforce local electroneutrality / acid–base pH equilibrium and update conductivity.
-    let update_chemistry =
-        |c_all: &mut [Vec<f64>], ph: &mut [f64], e_mag: &[f64], sigma_out: &mut [f64], alpha_out: &mut [Vec<f64>], z_eff_out: &mut [Vec<f64>]| {
-            let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
-            for n in 0..n_nodes {
-                if let Some(ci_idx) = counter_ion_idx {
-                    let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
-                    let mut other_charge = 0.0;
-                    for (s, sp) in ep.species.iter().enumerate() {
-                        if s == ci_idx {
-                            continue;
-                        }
-                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                        other_charge += sp.valence * c_val;
-                    }
-                    let c_ci = (-other_charge / z_ci).max(0.0);
-                    if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
-                        *slot = c_ci;
-                    }
-                }
-                let ph_n = if buffer_eq {
-                    ph_buf.clear();
-                    for (s, sp) in ep.species.iter().enumerate() {
-                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                        ph_buf.push((sp.valence, sp.acid_base, c_val));
-                    }
-                    let guess = ph.get(n).copied().unwrap_or(7.0);
-                    let solved = solve_local_ph(&ph_buf, guess);
-                    if let Some(slot) = ph.get_mut(n) {
-                        *slot = solved;
-                    }
-                    solved
-                } else {
-                    7.0
-                };
-
-                let em = e_mag.get(n).copied().unwrap_or(0.0);
-                let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
-                for (s, sp) in ep.species.iter().enumerate() {
-                    let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
-                    let ze = sp.valence * a;
-                    if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
-                        *slot = a;
-                    }
-                    if let Some(slot) = z_eff_out.get_mut(s).and_then(|v| v.get_mut(n)) {
-                        *slot = ze;
-                    }
-                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                    let mu_eff = sp.mobility.evaluate(em) * a;
-                    // z_eff and mu_eff share sign for anions and cations, so z_eff * mu_eff >= 0.
-                    sig += FARADAY * (ze * mu_eff).abs() * c_val;
-                }
-                if buffer_eq {
-                    let (h, oh) = water_ions(ph_n);
-                    sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
-                }
+    // Helper: enforce local electroneutrality / acid–base pH equilibrium and update conductivity
+    // (including Tier 2c Walden temperature scaling when thermal_coupling is enabled).
+    let update_chemistry = |c_all: &mut [Vec<f64>],
+                            ph: &mut [f64],
+                            e_mag: &[f64],
+                            temp: &[f64],
+                            sigma_out: &mut [f64],
+                            alpha_out: &mut [Vec<f64>],
+                            z_eff_out: &mut [Vec<f64>]| {
+        let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
+        for n in 0..n_nodes {
+            let t_n = temp.get(n).copied().unwrap_or(ep.temperature);
+            let t_sig_fac = thermal_cfg.map_or(1.0, |tc| tc.conductivity_factor(t_n));
+            if dilute_mode {
+                let sig = bg_sigma.get(n).copied().unwrap_or(MIN_IONIC_CONDUCTIVITY) * t_sig_fac;
                 if let Some(slot) = sigma_out.get_mut(n) {
                     *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
                 }
+                continue;
             }
-        };
+            if let Some(ci_idx) = counter_ion_idx {
+                let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
+                let mut other_charge = 0.0;
+                for (s, sp) in ep.species.iter().enumerate() {
+                    if s == ci_idx {
+                        continue;
+                    }
+                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                    other_charge += sp.valence * c_val;
+                }
+                let c_ci = (-other_charge / z_ci).max(0.0);
+                if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
+                    *slot = c_ci;
+                }
+            }
+            let ph_n = if buffer_eq {
+                ph_buf.clear();
+                for (s, sp) in ep.species.iter().enumerate() {
+                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                    ph_buf.push((sp.valence, sp.acid_base, c_val));
+                }
+                let guess = ph.get(n).copied().unwrap_or(7.0);
+                let solved = solve_local_ph(&ph_buf, guess);
+                if let Some(slot) = ph.get_mut(n) {
+                    *slot = solved;
+                }
+                solved
+            } else {
+                7.0
+            };
+
+            let em = e_mag.get(n).copied().unwrap_or(0.0);
+            let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
+            for (s, sp) in ep.species.iter().enumerate() {
+                let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
+                let ze = sp.valence * a;
+                if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
+                    *slot = a;
+                }
+                if let Some(slot) = z_eff_out.get_mut(s).and_then(|v| v.get_mut(n)) {
+                    *slot = ze;
+                }
+                let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                let mu_eff = sp.mobility.evaluate(em) * a;
+                // z_eff and mu_eff share sign for anions and cations, so z_eff * mu_eff >= 0.
+                sig += FARADAY * (ze * mu_eff).abs() * c_val;
+            }
+            if buffer_eq {
+                let (h, oh) = water_ions(ph_n);
+                sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
+            }
+            if let Some(slot) = sigma_out.get_mut(n) {
+                *slot = (sig * t_sig_fac).max(MIN_IONIC_CONDUCTIVITY);
+            }
+        }
+    };
 
     // Helper: solve variable-conductivity electric conduction + optional diffusion current RHS.
     let solve_phi = |sigma: &[f64], c_all: &[Vec<f64>], z_eff: &[Vec<f64>], ph: &[f64]| -> Result<(Vec<f64>, Csr<f64>, Vec<f64>, usize)> {
@@ -1367,31 +2330,47 @@ fn solve_electrophoresis_coupled(
         Ok(())
     };
 
-    // Helper: assemble (M, A, outflow_weights) for one species at given φ and α.
-    let assemble_species = |s: usize, phi: &[f64], alpha: Option<&[f64]>| -> Result<(Csr<f64>, Csr<f64>, Vec<f64>)> {
+    // Helper: assemble (M, A, outflow_weights) for one species at given φ, α, and temperature T.
+    let assemble_species = |s: usize, phi: &[f64], alpha: Option<&[f64]>, temp: &[f64]| -> Result<(Csr<f64>, Csr<f64>, Vec<f64>)> {
         let sp = ep.species.get(s).ok_or_else(|| Error::Internal("species index out of range".into()))?;
         let (mut m_mat, mut a_mat) = (graph.zero_matrix(&transport_layout), graph.zero_matrix(&transport_layout));
+        // Combine acid–base ionized fraction α(pH) with Walden thermal mobility scaling μ(T)/μ(T_ref).
+        let combined_alpha: Option<Vec<f64>> = match (alpha, thermal_cfg) {
+            (Some(a), Some(tc)) => Some(a.iter().zip(temp).map(|(&ai, &ti)| ai * tc.mobility_factor(ti)).collect()),
+            (None, Some(tc)) => Some(temp.iter().map(|&ti| tc.mobility_factor(ti)).collect()),
+            (Some(a), None) => Some(a.to_vec()),
+            (None, None) => None,
+        };
         for e in &mesh.elements {
             let el_phi: Vec<f64> = e.nodes.iter().map(|&i| phi.get(i).copied().unwrap_or(0.0)).collect();
-            let el_alpha: Option<Vec<f64>> = alpha.map(|a| e.nodes.iter().map(|&i| a.get(i).copied().unwrap_or(1.0)).collect());
-            let eof = if ep.electroosmotic { e.eof_mobility } else { 0.0 };
+            let el_alpha: Option<Vec<f64>> = combined_alpha.as_ref().map(|a| e.nodes.iter().map(|&i| a.get(i).copied().unwrap_or(1.0)).collect());
+            let t_elem = if !e.nodes.is_empty() {
+                e.nodes.iter().map(|&i| temp.get(i).copied().unwrap_or(ep.temperature)).sum::<f64>() / e.nodes.len() as f64
+            } else {
+                ep.temperature
+            };
+            let d_eff = match thermal_cfg {
+                Some(tc) => sp.diffusivity * tc.diffusivity_factor(t_elem),
+                None => sp.diffusivity,
+            };
+            let eof = if ep.electroosmotic { e.eof_mobility * thermal_cfg.map_or(1.0, |tc| tc.mobility_factor(t_elem)) } else { 0.0 };
             let (me, ae) = e
                 .kernel()?
-                .advection_diffusion_supg_with_alpha(sp.diffusivity, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate(em), eof)
+                .advection_diffusion_supg_with_alpha(d_eff, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate(em), eof)
                 .map_err(|err| Error::element(e.label, err))?;
             add_block(&mut m_mat, &transport_layout, &e.nodes, DofSet::CONCENTRATION, &me.data)?;
             add_block(&mut a_mat, &transport_layout, &e.nodes, DofSet::CONCENTRATION, &ae.data)?;
         }
         let targets = sp_outflow.get(s).ok_or_else(|| Error::Internal("outflow targets out of range".into()))?;
-        let fw = add_outflow_boundary(model, mesh, &transport_layout, targets, phi, sp, ep.electroosmotic, alpha, &mut a_mat)?;
+        let fw = add_outflow_boundary(model, mesh, &transport_layout, targets, phi, sp, ep.electroosmotic, combined_alpha.as_deref(), &mut a_mat)?;
         Ok((m_mat, a_mat, fw))
     };
 
     // Initial coupled electric state at t = 0.
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
     let (phi_init, _, _, _) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
     update_nodal_e_mag(&phi_init, &mut nodal_e_mag)?;
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
     let (mut phi_cur, mut last_k, mut last_f, mut last_factor_entries) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
 
     let gmres_opts = GmresOptions::default();
@@ -1404,6 +2383,8 @@ fn solve_electrophoresis_coupled(
     let mut potential_frames: Vec<Vec<f64>> = Vec::with_capacity(frame_indices.len());
     let mut conductivity_frames: Vec<Vec<f64>> = Vec::with_capacity(frame_indices.len());
     let mut ph_frames: Vec<Vec<f64>> = if buffer_eq { Vec::with_capacity(frame_indices.len()) } else { Vec::new() };
+    let mut temperature_frames: Vec<Vec<f64>> = if thermal_cfg.is_some() { Vec::with_capacity(frame_indices.len()) } else { Vec::new() };
+    let mut max_temp_rise = 0.0f64;
 
     if ep.transient.is_none() {
         // Steady coupled solve by Picard iteration.
@@ -1414,7 +2395,9 @@ fn solve_electrophoresis_coupled(
             total_picard += 1;
             let phi_old = phi_cur.clone();
             let c_old = c_cur.clone();
+            let t_old = temp_cur.clone();
             let mut max_dc = 0.0f64;
+            let mut max_dt = 0.0f64;
 
             for s in 0..n_species {
                 if counter_ion_idx == Some(s) {
@@ -1430,7 +2413,7 @@ fn solve_electrophoresis_coupled(
                     )));
                 }
                 let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-                let (_, a_mat, fw) = assemble_species(s, &phi_cur, alpha)?;
+                let (_, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
                 if let Some(slot) = last_outflow_w.get_mut(s) {
                     *slot = fw;
                 }
@@ -1462,7 +2445,21 @@ fn solve_electrophoresis_coupled(
                     }
                 }
             }
-            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
+            if let (Some(ts), Some(tc)) = (&thermal_sys, thermal_cfg) {
+                let f_q = ThermalSystem::joule_rhs(mesh, &nodal_sigma, &phi_cur)?;
+                let t_new = ts.solve(&temp_cur, &f_q, &f_q)?;
+                let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
+                let t_scale = tc.reference_temperature.max(1.0);
+                for ((dst, &p), &nw) in temp_cur.iter_mut().zip(&t_old).zip(&t_new) {
+                    let upd = (1.0 - omega) * p + omega * nw;
+                    let rel = (upd - p).abs() / t_scale;
+                    if rel > max_dt {
+                        max_dt = rel;
+                    }
+                    *dst = upd;
+                }
+            }
+            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
             let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
             let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
             let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
@@ -1471,7 +2468,7 @@ fn solve_electrophoresis_coupled(
             last_f = f_new;
             last_factor_entries = fe_new;
             update_nodal_e_mag(&phi_cur, &mut nodal_e_mag)?;
-            if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance {
+            if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance && max_dt <= ep.nonlinear.tolerance {
                 converged = true;
                 break;
             }
@@ -1490,10 +2487,20 @@ fn solve_electrophoresis_coupled(
                 eh.push(dot_slice(fw, cs));
             }
         }
+        detector_tracker.sample_all(0.0, &c_cur, true);
         potential_frames.push(phi_cur.clone());
         conductivity_frames.push(nodal_sigma.clone());
         if buffer_eq {
             ph_frames.push(ph_cur.clone());
+        }
+        if let Some(tc) = thermal_cfg {
+            for &ti in &temp_cur {
+                let rise = ti - tc.reference_temperature;
+                if rise > max_temp_rise {
+                    max_temp_rise = rise;
+                }
+            }
+            temperature_frames.push(temp_cur.clone());
         }
     } else {
         // Transient coupled θ-method with Picard iteration per increment.
@@ -1505,7 +2512,7 @@ fn solve_electrophoresis_coupled(
                 continue;
             }
             let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-            let (_, a0, fw0) = assemble_species(s, &phi_cur, alpha)?;
+            let (_, a0, fw0) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
             if let Some(slot) = prev_flux_out.get_mut(s) {
                 *slot = dot_slice(&fw0, c_cur.get(s).map(Vec::as_slice).unwrap_or_default());
             }
@@ -1513,9 +2520,12 @@ fn solve_electrophoresis_coupled(
                 *slot = Some(a0);
             }
         }
+        let mut f_q_prev = if thermal_sys.is_some() { ThermalSystem::joule_rhs(mesh, &nodal_sigma, &phi_cur)? } else { Vec::new() };
 
         let mut next_frame = 0usize;
-        if frame_indices.first() == Some(&0) {
+        let rec0 = frame_indices.first() == Some(&0);
+        detector_tracker.sample_all(0.0, &c_cur, rec0);
+        if rec0 {
             for s in 0..n_species {
                 if let Some(frames) = sp_frames.get_mut(s) {
                     frames.push(c_cur.get(s).cloned().unwrap_or_default());
@@ -1528,6 +2538,9 @@ fn solve_electrophoresis_coupled(
             conductivity_frames.push(nodal_sigma.clone());
             if buffer_eq {
                 ph_frames.push(ph_cur.clone());
+            }
+            if thermal_cfg.is_some() {
+                temperature_frames.push(temp_cur.clone());
             }
             next_frame = 1;
         }
@@ -1586,8 +2599,10 @@ fn solve_electrophoresis_coupled(
             }
 
             let c_prev_step = c_cur.clone();
+            let t_prev_step = temp_cur.clone();
             let mut last_a: Vec<Option<Csr<f64>>> = vec![None; n_species];
             let mut last_fw: Vec<Vec<f64>> = vec![vec![0.0; n_nodes]; n_species];
+            let mut last_fq = f_q_prev.clone();
             let mut step_converged = false;
 
             for iter in 0..ep.nonlinear.max_iterations {
@@ -1595,14 +2610,32 @@ fn solve_electrophoresis_coupled(
                 total_picard += 1;
                 let phi_old = phi_cur.clone();
                 let c_old = c_cur.clone();
+                let t_old = temp_cur.clone();
                 let mut max_dc = 0.0f64;
+                let mut max_dt = 0.0f64;
+
+                if let (Some(ts), Some(tc)) = (&thermal_sys, thermal_cfg) {
+                    let f_q = ThermalSystem::joule_rhs(mesh, &nodal_sigma, &phi_cur)?;
+                    let t_new = ts.solve(&t_prev_step, &f_q_prev, &f_q)?;
+                    let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
+                    let t_scale = tc.reference_temperature.max(1.0);
+                    for ((dst, &p), &nw) in temp_cur.iter_mut().zip(&t_old).zip(&t_new) {
+                        let upd = (1.0 - omega) * p + omega * nw;
+                        let rel = (upd - p).abs() / t_scale;
+                        if rel > max_dt {
+                            max_dt = rel;
+                        }
+                        *dst = upd;
+                    }
+                    last_fq = f_q;
+                }
 
                 for s in 0..n_species {
                     if counter_ion_idx == Some(s) {
                         continue;
                     }
                     let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-                    let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha)?;
+                    let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
                     // Mass-conserving θ-method: (M^{n+1} + θ Δt A^{n+1}) c^{n+1} = M^{n+1} c^n - (1 - θ) Δt A^n c^n + Δt f.
                     let lhs = m_mat.add_scaled(theta * dt, &a_mat)?;
                     let c_n = c_prev_step.get(s).map(Vec::as_slice).unwrap_or_default();
@@ -1647,7 +2680,7 @@ fn solve_electrophoresis_coupled(
                     }
                 }
 
-                update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
+                update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
                 let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
                 let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
                 let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
@@ -1657,7 +2690,7 @@ fn solve_electrophoresis_coupled(
                 last_factor_entries = fe_new;
                 update_nodal_e_mag(&phi_cur, &mut nodal_e_mag)?;
 
-                if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance {
+                if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance && max_dt <= ep.nonlinear.tolerance {
                     step_converged = true;
                     break;
                 }
@@ -1667,6 +2700,16 @@ fn solve_electrophoresis_coupled(
                 nonconverged_steps += 1;
             }
             prev_a = last_a;
+            f_q_prev = last_fq;
+
+            if let Some(tc) = thermal_cfg {
+                for &ti in &temp_cur {
+                    let rise = ti - tc.reference_temperature;
+                    if rise > max_temp_rise {
+                        max_temp_rise = rise;
+                    }
+                }
+            }
 
             // Accumulate eluted mass across outflow boundaries.
             let mut cur_flux_out = vec![0.0; n_species];
@@ -1685,7 +2728,9 @@ fn solve_electrophoresis_coupled(
             }
             prev_flux_out = cur_flux_out;
 
-            if frame_indices.get(next_frame) == Some(&step_k) {
+            let rec = frame_indices.get(next_frame) == Some(&step_k);
+            detector_tracker.sample_all(t_next, &c_cur, rec);
+            if rec {
                 for s in 0..n_species {
                     if let Some(frames) = sp_frames.get_mut(s) {
                         frames.push(c_cur.get(s).cloned().unwrap_or_default());
@@ -1698,6 +2743,9 @@ fn solve_electrophoresis_coupled(
                 conductivity_frames.push(nodal_sigma.clone());
                 if buffer_eq {
                     ph_frames.push(ph_cur.clone());
+                }
+                if thermal_cfg.is_some() {
+                    temperature_frames.push(temp_cur.clone());
                 }
                 next_frame += 1;
             }
@@ -1797,6 +2845,9 @@ fn solve_electrophoresis_coupled(
         .map(|((((sp, frames), eh), te), gmres)| build_species_result(sp.name.clone(), frames, eh, te, gmres, &mesh.xyz, &weights))
         .collect();
 
+    let (resolutions, min_resolution) = compute_band_resolutions(&species_results, ep);
+    let detectors = detector_tracker.finish();
+
     Ok(ElectrophoresisResult {
         step: step.name.clone(),
         nodes: mesh.labels.clone(),
@@ -1808,5 +2859,10 @@ fn solve_electrophoresis_coupled(
         conductivity_frames,
         ph_frames,
         picard_iterations: total_picard,
+        resolutions,
+        min_resolution,
+        detectors,
+        temperature_frames,
+        max_temperature_rise: max_temp_rise,
     })
 }

@@ -1,5 +1,6 @@
 //! fieldcraft-cli commands
 //! fieldcraft-cli run <script.json>
+//! fieldcraft-cli sweep <spec.json> [--out FILE.csv]
 //! fieldcraft-cli snapshot <script.json> --out shot.png [--view V | --camera JSON] [--size WxH] [--section x|y|z[=V]] [--field F]
 //! fieldcraft-cli features
 //! fieldcraft-cli mcp [--connect ADDR | --headless] [--automation-read-root DIR] [--automation-write-root DIR]
@@ -26,6 +27,10 @@ usage:
   fieldcraft-cli commands --json       the same as JSON, each command's parameters as JSON Schema
   fieldcraft-cli run <script.json>     run a script (a JSON array of {\"command\", \"params\"})
                                        and print the model summary
+  fieldcraft-cli sweep <spec.json> [--out FILE.csv]
+                                       run an electrophoresis parameter/geometry sweep
+                                       (solve.sweep), print the JSON report and optionally
+                                       write the RFC-4180 CSV trend table to FILE.csv
   fieldcraft-cli snapshot <script.json> --out FILE.png [--view V | --camera JSON]
                       [--size WxH] [--section x|y|z[=VALUE]] [--field FIELD]
                                        run a script and draw the model to a PNG with no
@@ -132,6 +137,7 @@ fn command(args: &[String], out: &mut impl Write) -> Result<(), Error> {
         Some("crashes") => crashes::run(args.get(1..).unwrap_or(&[]), out)?,
         Some("update") => update::run(args.get(1..).unwrap_or(&[]), out)?,
         Some("snapshot") => snapshot::run(args.get(1..).unwrap_or(&[]), out)?,
+        Some("sweep") => sweep(args.get(1..).unwrap_or(&[]), out)?,
         Some("run") => run(args.get(1).ok_or_else(|| format!("run needs a script\n\n{USAGE}"))?, out)?,
         Some("-V" | "--version") => writeln!(out, "fieldcraft-cli {}", fieldcraft_update::VERSION)?,
         Some("-h" | "--help" | "help") | None => write!(out, "{USAGE}")?,
@@ -252,6 +258,52 @@ fn run(path: &str, out: &mut impl Write) -> Result<(), Error> {
     let mut session = session_of(path)?;
     let info = session.execute("model.info", &json!({})).map_err(|e| e.to_string())?;
     writeln!(out, "{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?)?;
+    Ok(())
+}
+
+/// Run an electrophoresis parameter/geometry sweep spec (`solve.sweep`) from `args`, printing the
+/// JSON report to `out` and optionally writing the RFC-4180 CSV table to `--out FILE.csv`.
+fn sweep(args: &[String], out: &mut impl Write) -> Result<(), Error> {
+    let mut spec_path: Option<&str> = None;
+    let mut csv_out: Option<&str> = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i).map(String::as_str) {
+        if let Some(p) = arg.strip_prefix("--out=") {
+            if p.is_empty() || csv_out.is_some() {
+                return Err(format!("invalid --out option\n\n{USAGE}").into());
+            }
+            csv_out = Some(p);
+        } else if arg == "--out" {
+            let p = args.get(i + 1).map(String::as_str).ok_or_else(|| format!("--out needs a file path\n\n{USAGE}"))?;
+            if p.is_empty() || csv_out.is_some() {
+                return Err(format!("invalid --out option\n\n{USAGE}").into());
+            }
+            csv_out = Some(p);
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown sweep option `{arg}`\n\n{USAGE}").into());
+        } else if spec_path.is_none() {
+            spec_path = Some(arg);
+        } else {
+            return Err(format!("unexpected argument `{arg}`\n\n{USAGE}").into());
+        }
+        i += 1;
+    }
+    let path = spec_path.ok_or_else(|| format!("sweep needs a spec JSON file\n\n{USAGE}"))?;
+    let size = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.len();
+    if size > MAX_SCRIPT_BYTES {
+        return Err(format!("{path}: larger than {} MB", MAX_SCRIPT_BYTES / (1024 * 1024)).into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let spec: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let mut session = Session::default();
+    session.solver_diagnostics = fieldcraft_engine::crash::default_dir();
+    let reply = session.execute("solve.sweep", &spec).map_err(|e| e.to_string())?;
+    if let Some(csv_path) = csv_out {
+        let csv = reply.get("csv").and_then(serde_json::Value::as_str).ok_or_else(|| "sweep reply did not include csv".to_string())?;
+        fieldcraft_engine::write_output(Path::new(csv_path), csv.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    writeln!(out, "{}", serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())?)?;
     Ok(())
 }
 

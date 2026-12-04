@@ -203,6 +203,34 @@ impl<'a> TransportElement<'a> {
         Ok(m)
     }
 
+    /// Volumetric Joule heating source vector `f_a = ∫ N_a σ(x) |∇φ(x)|² dΩ` (W) integrated
+    /// directly at every quadrature point for spatially varying nodal conductivity `nodal_sigma`
+    /// and nodal potential `phi` (used by Tier 2c electro-thermal Joule heating coupling).
+    pub fn joule_source_nodal(&self, nodal_sigma: &[f64], phi: &[f64]) -> Result<Vec<f64>> {
+        let n = self.nodes();
+        if nodal_sigma.len() != n || phi.len() != n {
+            return Err(Error::Invalid(format!("expected {n} nodal values for Joule source, got sigma={} and phi={}", nodal_sigma.len(), phi.len())));
+        }
+        let mut rhs = vec![0.0; n];
+        for p in self.full.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let sigma: f64 = s.values().iter().zip(nodal_sigma).map(|(&ni, &si)| ni * si).sum::<f64>().max(0.0);
+            let mut e = [0.0; 3];
+            for (gi, &ph) in g.gradients().iter().zip(phi) {
+                e[0] -= gi[0] * ph;
+                e[1] -= gi[1] * ph;
+                e[2] -= gi[2] * ph;
+            }
+            let q = sigma * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            let w = g.det * p.weight * self.thickness * q;
+            for (slot, &ni) in rhs.iter_mut().zip(s.values()) {
+                *slot += w * ni;
+            }
+        }
+        Ok(rhs)
+    }
+
     /// Liquid-junction diffusion current RHS contribution for one species:
     /// `f_a = −∫ (F D_i z_eff(x) ∇c_i(x)) · ∇N_a dΩ`, where `faraday_d = F * D_i`,
     /// `nodal_z_eff` is the effective valence `z_i α_i(pH)` at each element node, and `nodal_c`
@@ -584,6 +612,42 @@ pub fn outflow_edge_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], thickness: f64, e
         }
     }
     Ok((mat, flux_w))
+}
+
+/// 2D convection film matrix `H_ab = h ∫ N_a N_b t ds` on a 2D boundary edge (`Line2` or `Line3`)
+/// in the XY plane with out-of-plane `thickness` (m) and film coefficient `film` (W/(m²·K)).
+pub fn edge_film(xyz: &[[f64; 3]], thickness: f64, film: f64) -> Result<Matrix> {
+    let n = xyz.len();
+    if !(thickness > 0.0 && thickness.is_finite()) {
+        return Err(Error::Invalid(format!("edge thickness must be positive and finite, got {thickness}")));
+    }
+    let (basis, n_pts) = match n {
+        2 => (Basis::Line2, 2),
+        3 => (Basis::Line3, 3),
+        k => return Err(Error::Invalid(format!("a 2D boundary edge has 2 or 3 nodes, got {k}"))),
+    };
+    let mut mat = Matrix::zeros(n);
+    for &(xi, weight) in gauss_legendre(n_pts) {
+        let s = basis.eval([xi, 0.0, 0.0]);
+        let mut tang = [0.0; 3];
+        for (d, x) in s.derivatives().iter().zip(xyz) {
+            tang[0] += d[0] * x[0];
+            tang[1] += d[0] * x[1];
+            tang[2] += d[0] * x[2];
+        }
+        let ds = libm::hypot(tang[0], tang[1]);
+        if !(ds > 0.0 && ds.is_finite()) {
+            return Err(Error::Degenerate("a convection edge is collapsed (zero length)".into()));
+        }
+        let w = weight * ds * thickness * film;
+        let nv = s.values();
+        for (i, &a) in nv.iter().enumerate() {
+            for (j, &b) in nv.iter().enumerate() {
+                mat.add(i, j, w * a * b);
+            }
+        }
+    }
+    Ok(mat)
 }
 
 #[cfg(test)]
