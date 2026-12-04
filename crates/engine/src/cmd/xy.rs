@@ -17,7 +17,7 @@ use crate::{CommandKind, CommandSpec, EngineError, Result, Session, StepResult};
 pub const XY: CommandSpec = CommandSpec {
     id: "results.xy",
     label: "XY Plot",
-    params: r#"{"step": "Load", "y": {"field": "displacement_z", "node": 21}, "x": "auto", "every": 1, "path": "tip.csv"} — a quantity of a solved step against its natural axis: `x` "load_factor" (nonlinear static), "time" (explicit, transient heat), "mode" (frequency and buckling) or "auto" (the step's own, the default). `y` is {"field": <a contour field id>, "node": <label>} (a nodal field per frame or mode: on nonlinear static steps the displacements, whose frames start at load factor 0; on heat steps the temperature), {"energy": "kinetic|internal|hourglass|viscous|external|constraint|contact|friction|plastic|eroded|added_kinetic|balance"}, {"history": "constraint_force_x|_y|_z|momentum_x|_y|_z|increment"}, {"history_node": 21, "quantity": "displacement|displacement_x|…|velocity_z"} (explicit histories), {"reaction": "top", "component": "x|y|z|magnitude"} (nonlinear static: the reaction sum on a set per frame), "frequency" (frequency steps) or "load_factor" (buckling steps). On nonlinear static steps `x` may instead be {"displacement": "top", "component": "x|y|z|magnitude"} (the mean displacement of a set's nodes per frame) or {"displacement_node": 21, "component": …}: a reaction against it is a force–travel curve. An explicit step's `constraint_force` history is its reaction against time. At most 100000 points: `every` keeps one in so many (by default enough to fit). A stale result is refused. With `path` the series is written as CSV (a header line, then x,y rows). Replies {step, x: {label, values}, y: {label, values}, points, every, frames?} (`frames`: the field frame of each point, for results.frame)"#,
+    params: r#"{"step": "Load", "y": {"field": "displacement_z", "node": 21}, "x": "auto", "every": 1, "path": "tip.csv"} — a quantity of a solved step against its natural axis: `x` "load_factor" (nonlinear static), "time" (explicit, transient heat, electrophoresis), "mode" (frequency and buckling) or "auto" (the step's own, the default). `y` is {"field": <a contour field id>, "node": <label>} (a nodal field per frame or mode: on nonlinear static steps the displacements, whose frames start at load factor 0; on heat steps the temperature), {"detector": "lif_22mm", "species"?: "dna_100bp"} (electrophoresis virtual detector electropherogram trace vs time), {"energy": "kinetic|internal|hourglass|viscous|external|constraint|contact|friction|plastic|eroded|added_kinetic|balance"}, {"history": "constraint_force_x|_y|_z|momentum_x|_y|_z|increment"}, {"history_node": 21, "quantity": "displacement|displacement_x|…|velocity_z"} (explicit histories), {"reaction": "top", "component": "x|y|z|magnitude"} (nonlinear static: the reaction sum on a set per frame), "frequency" (frequency steps) or "load_factor" (buckling steps). On nonlinear static steps `x` may instead be {"displacement": "top", "component": "x|y|z|magnitude"} (the mean displacement of a set's nodes per frame) or {"displacement_node": 21, "component": …}: a reaction against it is a force–travel curve. An explicit step's `constraint_force` history is its reaction against time. At most 100000 points: `every` keeps one in so many (by default enough to fit). A stale result is refused. With `path` the series is written as CSV (a header line, then x,y rows). Replies {step, x: {label, values}, y: {label, values}, points, every, frames?} (`frames`: the field frame of each point, for results.frame)"#,
     form: Some(super::forms::RESULTS_XY),
     kind: CommandKind::Session,
     requires: &[Requirement::Result],
@@ -244,6 +244,48 @@ fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Val
             frames,
         });
     }
+    if let Some(det_name) = y.get("detector") {
+        let Kind::Electrophoresis(ep) = r.kind() else {
+            return Err(y_error(format!("step `{step}` is not an electrophoresis step; it has no virtual detectors")));
+        };
+        let det_name = det_name.as_str().ok_or_else(|| y_error("`detector` must be a detector name"))?;
+        let det = ep.detector_by_name(det_name).ok_or_else(|| {
+            let names: Vec<&str> = ep.detectors.iter().map(|d| d.name.as_str()).collect();
+            y_error(format!(
+                "detector `{det_name}` was not recorded in step `{step}`; {}",
+                if names.is_empty() { "step has no virtual detectors".to_string() } else { format!("available: {}", names.join(", ")) }
+            ))
+        })?;
+        let sp_req = y.get("species").and_then(Value::as_str);
+        if let Some(sp_name) = sp_req.filter(|s| !s.is_empty() && *s != "all") {
+            let trace = det.species.iter().find(|sp| sp.name == sp_name).ok_or_else(|| {
+                let names: Vec<&str> = det.species.iter().map(|sp| sp.name.as_str()).collect();
+                y_error(format!("species `{sp_name}` was not recorded on detector `{det_name}`; available: {}", names.join(", ")))
+            })?;
+            return Ok(Series {
+                x_label,
+                y_label: format!("{sp_name} at {det_name}"),
+                len: ep.times.len().min(trace.signal.len()),
+                point: Box::new(move |i| Ok((ep.times.get(i).copied().unwrap_or(f64::NAN), trace.signal.get(i).copied().unwrap_or(f64::NAN)))),
+                x_shown: shown_as(s, Quantity::Time),
+                y_shown: plain(),
+                frames: true,
+            });
+        }
+        return Ok(Series {
+            x_label,
+            y_label: format!("Total signal at {det_name}"),
+            len: ep.times.len(),
+            point: Box::new(move |i| {
+                let t = ep.times.get(i).copied().unwrap_or(f64::NAN);
+                let sum: f64 = det.species.iter().filter_map(|sp| sp.signal.get(i).copied()).sum();
+                Ok((t, sum))
+            }),
+            x_shown: shown_as(s, Quantity::Time),
+            y_shown: plain(),
+            frames: true,
+        });
+    }
     if let Some(set) = y.get("reaction") {
         let frames = nonlinear_frames(step, r).map_err(y_error)?;
         let set = set.as_str().ok_or_else(|| y_error("`reaction` must be a set name"))?;
@@ -364,7 +406,7 @@ fn series<'a>(s: &'a Session, step: &str, r: &'a StepResult, axis: Axis, y: &Val
             frames: false,
         });
     }
-    Err(y_error("must have one of `field` (with `node`), `reaction`, `energy`, `history` or `history_node` (with `quantity`)"))
+    Err(y_error("must have one of `field` (with `node`), `detector`, `reaction`, `energy`, `history` or `history_node` (with `quantity`)"))
 }
 
 /// The frames of a nonlinear static step.
@@ -685,5 +727,21 @@ mod tests {
         let mut empty = Session::default();
         let e = empty.execute("results.xy", &json!({"y": "frequency"})).unwrap_err().to_string();
         assert!(e.contains("solve"), "{e}");
+    }
+
+    #[test]
+    fn electrophoresis_detector_series_plots_species_and_total() {
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-ladder"})).unwrap();
+        s.execute("solve.electrophoresis", &json!({"step": "DNA_100bp_Run"})).unwrap();
+        let sp = s.execute("results.xy", &json!({"step": "DNA_100bp_Run", "y": {"detector": "lif_22mm", "species": "dna_100bp"}})).unwrap();
+        assert_eq!(sp["y"]["label"], "dna_100bp at lif_22mm");
+        assert!(sp["points"].as_u64().unwrap() >= 10);
+        let ys: Vec<f64> = sp["y"]["values"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        assert!(ys.iter().copied().fold(0.0, f64::max) > 0.05, "100 bp band should cross lif_22mm: {ys:?}");
+        let total = s.execute("results.xy", &json!({"step": "DNA_100bp_Run", "y": {"detector": "lif_22mm"}})).unwrap();
+        assert_eq!(total["y"]["label"], "Total signal at lif_22mm");
+        assert!(s.execute("results.xy", &json!({"step": "DNA_100bp_Run", "y": {"detector": "missing"}})).is_err());
+        assert!(s.execute("results.xy", &json!({"step": "DNA_100bp_Run", "y": {"detector": "lif_22mm", "species": "missing"}})).is_err());
     }
 }

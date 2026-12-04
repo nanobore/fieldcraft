@@ -101,6 +101,52 @@ pub fn summary_in(command: &str, v: &Value, units: Option<&DisplaySystem>) -> St
             Ok(f) => format!("total reaction force ({})", with_unit(components(&f, 0.0), unit(Quantity::Force, units).as_deref())),
             Err(_) => scalars(v),
         },
+        "solve.sweep" => {
+            let total = v["cases"].as_u64().unwrap_or(0);
+            let ok = v["succeeded"].as_u64().unwrap_or(0);
+            let best_rs = v["rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["min_resolution"].as_f64())
+                .filter(|x| x.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mut s = format!("{ok} of {} succeeded", plural(total, "case"));
+            if best_rs.is_finite() {
+                s.push_str(&format!(", best min R_s {best_rs:.2}"));
+            }
+            s
+        }
+        "solve.electrophoresis" => {
+            let mut parts = Vec::new();
+            if let Some(n) = v["species"].as_array().map(Vec::len) {
+                parts.push(format!("{n} species"));
+            }
+            if let Some(rs) = v["min_resolution"].as_f64().filter(|x| x.is_finite()) {
+                parts.push(format!("min R_s {rs:.2}"));
+            }
+            if let Some(p) = v["total_power"].as_f64().filter(|x| x.is_finite()) {
+                parts.push(format!("power {}", with_unit(number(p), unit(Quantity::Power, units).as_deref())));
+            }
+            if let Some(dt) = v["max_temperature_rise"].as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                parts.push(format!("max ΔT {}", with_unit(number(dt), unit(Quantity::TemperatureDifference, units).as_deref())));
+            }
+            parts.join(", ")
+        }
+        "solve.electric" => {
+            let mut parts = Vec::new();
+            if let Some(p) = v["total_power"].as_f64().filter(|x| x.is_finite()) {
+                parts.push(format!("Joule power {}", with_unit(number(p), unit(Quantity::Power, units).as_deref())));
+            }
+            if let Some(n) = v["electrodes"].as_array().map(Vec::len) {
+                parts.push(plural(n as u64, "electrode"));
+            }
+            parts.join(", ")
+        }
+        "model.electrophoresis.preview" => {
+            let n = count("species");
+            format!("t = 0 preview: {n} species")
+        }
         _ => scalars(v),
     };
     if line.is_empty() { "done".into() } else { one_line(&line) }
@@ -185,6 +231,26 @@ pub fn done(command: &str, label: &str, params: &Value, v: &Value) -> String {
             label.map(|l| format!("Opened the {l} sample"))
         }
         "solve.run" => v.get("steps").and_then(Value::as_array).map(|s| format!("Solved {}", plural(s.len() as u64, "step"))),
+        "solve.sweep" => {
+            let total = v["cases"].as_u64().unwrap_or(0);
+            let ok = v["succeeded"].as_u64().unwrap_or(0);
+            Some(format!("Sweep finished: {ok} of {} succeeded", plural(total, "case")))
+        }
+        "model.electrophoresis.preview" => {
+            let st = v["step"].as_str().unwrap_or("the step");
+            Some(format!("Previewing initial state of {st} (t = 0)"))
+        }
+        "model.electrophoresis.assay.export" => {
+            let name = v["assay"]["name"].as_str().unwrap_or("assay");
+            match v["path"].as_str().map(crate::files::file_name) {
+                Some(file) => Some(format!("Exported assay {name} to {file}")),
+                None => Some(format!("Exported assay template {name}")),
+            }
+        }
+        "model.electrophoresis.assay.apply" => {
+            let st = v["step"].as_str().unwrap_or("the step");
+            Some(format!("Applied assay template to step {st}"))
+        }
         "edit.undo" | "edit.redo" => sentence(command, v),
         c if c.starts_with("solve.") => Some(format!("Solved {step}", step = params["step"].as_str().unwrap_or("the step"))),
         _ => None,
@@ -312,6 +378,7 @@ pub fn show(app: &mut ModelApp, ui: &mut egui::Ui, t: &Tokens) {
                 value(ui, t, egui::Id::unique("fc_deck_read"), &reply.value, 0);
             }
             "model.check" => diagnostics(app, ui, &reply.value, &mut acts),
+            "solve.sweep" => sweep_table(ui, t, &reply.value, units),
             c if SOLVES.contains(&c) => solve_summary(ui, t, &reply.value, units),
             "model.activity" => activity(ui, t, &reply.value),
             "geometry.bodies" => bodies(ui, t, &reply.value, app.session.units(), &mut acts),
@@ -847,6 +914,101 @@ fn more_than(ui: &mut egui::Ui, t: &Tokens, n: usize, max: usize) {
     if n > max {
         ui.label(RichText::new(format!("… {} more", n - max)).small().color(t.text_dim));
     }
+}
+
+/// The Step Table: each boundary condition and load against the steps, ticked where active.
+fn sweep_table(ui: &mut egui::Ui, t: &Tokens, v: &Value, units: Option<&DisplaySystem>) {
+    let total = v["cases"].as_u64().unwrap_or(0);
+    let ok = v["succeeded"].as_u64().unwrap_or(0);
+    let failed = v["failed"].as_u64().unwrap_or(0);
+    if failed == 0 {
+        kit::check_status_line(ui, "fc_reply_sweep:verdict", &format!("All {} succeeded", plural(total, "case")), kit::CheckStatus::Ok);
+    } else {
+        kit::check_status_line(
+            ui,
+            "fc_reply_sweep:verdict",
+            &format!("{failed} of {} failed ({ok} succeeded)", plural(total, "case")),
+            kit::CheckStatus::Error,
+        );
+    }
+    if let Some(path) = v["csv_path"].as_str() {
+        kit::status_line(ui, &format!("Saved CSV: {}", crate::files::file_name(path)), kit::StatusTone::Dim);
+    }
+    let rows = v["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    let power_u = unit(Quantity::Power, units);
+    let dt_u = unit(Quantity::TemperatureDifference, units);
+    let p_head = fieldcraft_engine::results::with_unit("Power", power_u.as_deref());
+    let dt_head = fieldcraft_engine::results::with_unit("ΔT", dt_u.as_deref());
+    let columns = [
+        kit::Column::new("Case", 1.7).flex(),
+        kit::Column::new("Min R_s", 1.0).flex(),
+        kit::Column::new(&p_head, 0.9).flex(),
+        kit::Column::new(&dt_head, 0.8).flex(),
+    ];
+    kit::table_custom(ui, "fc_reply_sweep", &columns, "", |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (i, row) in rows.iter().take(MAX_ROWS).enumerate() {
+            let label = row["case"].as_str().unwrap_or("?");
+            let is_err = row["status"].as_str() != Some("ok");
+            let mut tip_lines = Vec::new();
+            if let Some(params) = row["params"].as_object() {
+                for (k, val) in params {
+                    if let Some(s) = scalar(val) {
+                        tip_lines.push(format!("{k}: {s}"));
+                    }
+                }
+            }
+            if let (Some(lo), Some(hi)) = (row["ph_min"].as_f64(), row["ph_max"].as_f64()) {
+                tip_lines.push(format!("pH: {lo:.2} – {hi:.2}"));
+            }
+            if let Some(err) = row["error"].as_str() {
+                tip_lines.push(format!("Error: {err}"));
+            }
+            let tip = tip_lines.join("\n");
+            table.row(ui, &format!("case:{i}:{label}"), false, |cells| {
+                cells.cell(|ui| {
+                    let r = kit::text(ui, label, kit::Text::NameCell(false));
+                    if !tip.is_empty() {
+                        r.backing_on_hover_text(&tip);
+                    }
+                });
+                cells.cell(|ui| {
+                    if is_err {
+                        kit::check_status_line(ui, &format!("fc_reply_sweep:err:{i}"), "Error", kit::CheckStatus::Error)
+                            .backing_on_hover_text(row["error"].as_str().unwrap_or("Case failed"));
+                    } else if let Some(rs) = row["min_resolution"].as_f64().filter(|x| x.is_finite()) {
+                        let status = if rs >= 1.5 {
+                            kit::CheckStatus::Ok
+                        } else if rs >= 1.0 {
+                            kit::CheckStatus::Warning
+                        } else {
+                            kit::CheckStatus::Error
+                        };
+                        kit::check_status_line(ui, &format!("fc_reply_sweep:rs:{i}"), &format!("{rs:.2}"), status);
+                    } else {
+                        kit::text(ui, "—", kit::Text::Cell);
+                    }
+                });
+                cells.cell(|ui| {
+                    let txt = row["total_power"].as_f64().filter(|x| x.is_finite()).map_or("—".into(), number);
+                    kit::text(ui, &txt, kit::Text::Cell);
+                });
+                cells.cell(|ui| {
+                    let txt = row["max_temperature_rise"].as_f64().filter(|x| x.is_finite()).map_or("—".into(), number);
+                    kit::text(ui, &txt, kit::Text::Cell);
+                });
+            });
+        }
+    });
+    if rows.len() > MAX_ROWS {
+        kit::status_line(ui, &format!("… {} more cases", rows.len() - MAX_ROWS), kit::StatusTone::Dim);
+    }
+    kit::section(ui, "fc_reply_sweep_details", "Details", false, |ui| {
+        value(ui, t, egui::Id::unique("fc_reply_sweep_raw"), &v["rows"], 0);
+    });
 }
 
 /// The Step Table: each boundary condition and load against the steps, ticked where active.

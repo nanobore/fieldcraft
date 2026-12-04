@@ -743,6 +743,7 @@ pub fn dna_ladder() -> Value {
                 "gel": {"type": "agarose", "concentration_percent": 1.0},
                 "well": {"type": "gaussian", "center": [8.0, 4.0, 2.0], "sigma": [0.8, 0.0, 0.0], "amplitude": 1.0},
                 "transient": {"end_time": 2400.0, "increment": 30.0, "theta": 0.5, "frames": 16},
+                "detectors": [{"name": "lif_22mm", "kind": {"type": "plane", "axis": 0, "position": 22.0, "half_width": 0.5}}],
                 "boundary_conditions": ["cathode_0V", "anode_30V", "anode_out"]
             }
         }
@@ -839,7 +840,8 @@ pub fn dna_itp() -> Value {
                     "joule_heating": true,
                     "temperature": 25.0,
                     "coupling": {"type": "buffer_equilibrium", "diffusion_potential": true, "background_conductivity": false},
-                    "nonlinear": {"max_iterations": 25, "tolerance": 1e-5, "relaxation": 0.8}
+                    "nonlinear": {"max_iterations": 25, "tolerance": 1e-5, "relaxation": 0.8},
+                    "detectors": [{"name": "itp_16mm", "kind": {"type": "plane", "axis": 0, "position": 16.0, "half_width": 0.5}}]
                 },
                 "boundary_conditions": ["cathode_0V", "anode_120V", "gly_cathode", "tris_cathode", "cl_cathode", "cl_anode", "tris_anode", "gly_anode", "anode_out"]
             }

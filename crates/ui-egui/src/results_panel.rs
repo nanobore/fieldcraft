@@ -6,7 +6,9 @@
 //! units ([`Plot::units`]): the result is stored in SI and converted here as it is shown.
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
-use fieldcraft_engine::results::{ComponentCheck, Field, FluidResult, Kind, Quantity, shown as shown_in, true_scale, unit_of, with_unit as titled};
+use fieldcraft_engine::results::{
+    ComponentCheck, ElectrophoresisResult, Field, FluidResult, Kind, Quantity, shown as shown_in, true_scale, unit_of, with_unit as titled,
+};
 use fieldcraft_explicit::{Energies, ExplicitResult};
 use serde_json::{Value, json};
 
@@ -468,6 +470,7 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
         }
         kit::checkbox(ui, "Loads & BCs", &mut app.ui.result_symbols).backing_on_hover_text("The symbols of the step's boundary conditions and loads");
     });
+    let mut open_ep_form: Option<&'static str> = None;
     if let Kind::Explicit(e) = plot.result.kind() {
         kit::divider(ui, "fc_results_explicit");
         explicit(ui, e, plot, t, &mut run);
@@ -534,104 +537,7 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
         heat_flows(ui, &fieldcraft_engine::results::heat_flows(h, &plot.units), &plot.units);
     } else if let Kind::Electrophoresis(ep) = plot.result.kind() {
         kit::divider(ui, "fc_results_electrophoresis");
-        if plot.view.contour == Some(Field::Concentration) && ep.species.len() > 1 {
-            let selected = plot.view.species.and_then(|i| ep.species.get(i)).map_or("All species", |sp| sp.name.as_str());
-            kit::row(ui, "Species", |ui| {
-                kit::bounded_dropdown_menu(ui, "fc_results_species", selected, ui.available_width(), |ui| {
-                    if ui.selectable_label(plot.view.species.is_none(), "All species").clicked() {
-                        run.push(("results.contour", json!({"field": "concentration", "species": "all"})));
-                    }
-                    for (idx, sp) in ep.species.iter().enumerate() {
-                        if ui.selectable_label(plot.view.species == Some(idx), &sp.name).clicked() {
-                            run.push(("results.contour", json!({"field": "concentration", "species": sp.name})));
-                        }
-                    }
-                })
-            });
-        }
-        if let Some((k, at, n)) = plot.frame() {
-            kit::row(ui, "Frame", |ui| {
-                let mut frame = k;
-                if kit::slider(
-                    ui,
-                    &mut frame,
-                    0..=n.saturating_sub(1),
-                    kit::Slider { integer: true, format: |v| format!("{v:.0}"), ..Default::default() },
-                )
-                .changed()
-                {
-                    run.push(("results.frame", json!({"frame": frame})));
-                }
-                let mut animate = plot.view.animate;
-                if kit::checkbox(ui, "Animate", &mut animate).backing_on_hover_text("Play the electrophoresis frames over time").changed() {
-                    run.push(("results.animate", json!({"on": animate})));
-                }
-            });
-            kit::status_line(ui, &format!("t = {}", with_unit(number(at), unit_of(Quantity::Time, &plot.units).as_deref())), kit::StatusTone::Dim);
-        }
-        let p_shown = fieldcraft_engine::results::shown(Quantity::Power, ep.electric.total_power, &plot.units);
-        kit::status_line(
-            ui,
-            &format!("Joule power: {}", with_unit(number(p_shown), unit_of(Quantity::Power, &plot.units).as_deref())),
-            kit::StatusTone::Dim,
-        );
-        let frame_idx = plot.pick.frame.unwrap_or(ep.times.len().saturating_sub(1));
-        if let Some(min_rs) = ep.min_resolution {
-            kit::status_line(ui, &format!("Min resolution R_s: {min_rs:.2}"), kit::StatusTone::Dim);
-        }
-        if !ep.temperature_frames.is_empty() {
-            let dt_shown = fieldcraft_engine::results::shown(Quantity::TemperatureDifference, ep.max_temperature_rise, &plot.units);
-            kit::status_line(
-                ui,
-                &format!("Max Joule ΔT: {}", with_unit(number(dt_shown), unit_of(Quantity::TemperatureDifference, &plot.units).as_deref())),
-                kit::StatusTone::Dim,
-            );
-        }
-        if let Some(ph_frame) = ep.ph_at_frame(frame_idx) {
-            let ph_min = ph_frame.iter().copied().fold(f64::INFINITY, f64::min);
-            let ph_max = ph_frame.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if ph_min.is_finite() && ph_max.is_finite() {
-                kit::status_line(ui, &format!("pH: {ph_min:.2} – {ph_max:.2}"), kit::StatusTone::Dim);
-            }
-        }
-        let len_unit = unit_of(Quantity::Length, &plot.units);
-        for sp in &ep.species {
-            if let Some(c) = sp.centroid_history.get(frame_idx) {
-                let x = fieldcraft_engine::results::shown(Quantity::Length, c[0], &plot.units);
-                let mut line = format!("{}: x = {}", sp.name, with_unit(number(x), len_unit.as_deref()));
-                if let Some(s) = sp.spread_history.get(frame_idx) {
-                    let sx = fieldcraft_engine::results::shown(Quantity::Length, s[0], &plot.units);
-                    line.push_str(&format!(", σ = {}", with_unit(number(sx), len_unit.as_deref())));
-                }
-                if sp.enrichment_factor > 1.25 {
-                    line.push_str(&format!(" ({:.1}× peak)", sp.enrichment_factor));
-                }
-                if sp.total_eluted > 0.0
-                    && let Some(&m0) = sp.mass_history.first()
-                    && m0 > 0.0
-                {
-                    let pct = (100.0 * sp.total_eluted / m0).clamp(0.0, 100.0);
-                    line.push_str(&format!(" ({pct:.0}% eluted)"));
-                }
-                kit::status_line(ui, &line, kit::StatusTone::Dim);
-            }
-        }
-        let time_unit = unit_of(Quantity::Time, &plot.units);
-        for det in &ep.detectors {
-            let mut summary = format!("Detector {}:", det.name);
-            for tr in &det.temporal_resolutions {
-                summary.push_str(&format!(" R_s({}/{})={:.2}", tr.species_a, tr.species_b, tr.resolution));
-            }
-            if det.temporal_resolutions.is_empty() {
-                for sp in &det.species {
-                    if let Some(rt) = sp.retention_time {
-                        let rt_shown = fieldcraft_engine::results::shown(Quantity::Time, rt, &plot.units);
-                        summary.push_str(&format!(" {}={}", sp.name, with_unit(number(rt_shown), time_unit.as_deref())));
-                    }
-                }
-            }
-            kit::status_line(ui, &summary, kit::StatusTone::Dim);
-        }
+        open_ep_form = electrophoresis(ui, ep, plot, t, &mut run);
     } else if let Kind::Electric(e) = plot.result.kind() {
         kit::divider(ui, "fc_results_electric");
         let p_shown = fieldcraft_engine::results::shown(Quantity::Power, e.total_power, &plot.units);
@@ -687,6 +593,9 @@ fn rows(app: &mut ModelApp, plot: &Plot, ui: &mut egui::Ui, t: &Tokens) {
     for (id, params) in run {
         // The reaction sums land in `app.reactions` (ModelApp::run_form).
         let _ = app.run(id, params);
+    }
+    if let Some(cmd) = open_ep_form {
+        app.open_form(cmd, json!({"step": plot.view.step}));
     }
     if save_view {
         // The form starts with a free name and the viewport's camera.
@@ -963,6 +872,336 @@ fn explicit(ui: &mut egui::Ui, e: &ExplicitResult, plot: &Plot, t: &Tokens, run:
     });
 }
 
+/// Resolution threshold verdict (`R_s >= 1.5` baseline separated; `>= 1.0` partial; `< 1.0` overlap).
+fn resolution_status(rs: f64) -> (kit::CheckStatus, &'static str) {
+    if rs >= 1.5 {
+        (kit::CheckStatus::Ok, "Baseline separated")
+    } else if rs >= 1.0 {
+        (kit::CheckStatus::Warning, "Partially resolved")
+    } else {
+        (kit::CheckStatus::Error, "Overlapping bands")
+    }
+}
+
+/// Deterministic series colour from the active theme tokens (no hardcoded RGB values).
+fn species_color(index: usize, t: &Tokens) -> Color32 {
+    let palette = [t.accent, t.ok, t.warm, t.error, t.contour[0], t.contour[1], t.contour[2], t.contour[4]];
+    palette.get(index % palette.len()).copied().unwrap_or(t.accent)
+}
+
+/// An electrophoresis step's controls and analysis dashboard: species picker, frame slider +
+/// animation, Joule power / temperature / pH / resolution verdict, interactive multi-species
+/// electropherogram plot (clicking scrubs time), separation metrics table, and workflow buttons.
+/// Returns a command id to open as a form when a workflow button (`Export Assay…`, `Run Sweep…`)
+/// is clicked.
+fn electrophoresis(
+    ui: &mut egui::Ui,
+    ep: &ElectrophoresisResult,
+    plot: &Plot,
+    t: &Tokens,
+    run: &mut Vec<(&'static str, Value)>,
+) -> Option<&'static str> {
+    if plot.view.contour == Some(Field::Concentration) && ep.species.len() > 1 {
+        let selected = plot.view.species.and_then(|i| ep.species.get(i)).map_or("All species", |sp| sp.name.as_str());
+        kit::row(ui, "Species", |ui| {
+            kit::bounded_dropdown_menu(ui, "fc_results_species", selected, ui.available_width(), |ui| {
+                if ui.selectable_label(plot.view.species.is_none(), "All species").clicked() {
+                    run.push(("results.contour", json!({"field": "concentration", "species": "all"})));
+                }
+                for (idx, sp) in ep.species.iter().enumerate() {
+                    if ui.selectable_label(plot.view.species == Some(idx), &sp.name).clicked() {
+                        run.push(("results.contour", json!({"field": "concentration", "species": sp.name})));
+                    }
+                }
+            })
+        });
+    }
+    let time_unit = unit_of(Quantity::Time, &plot.units);
+    if let Some((k, at, n)) = plot.frame() {
+        kit::row(ui, "Frame", |ui| {
+            let mut frame = k;
+            if kit::slider(
+                ui,
+                &mut frame,
+                0..=n.saturating_sub(1),
+                kit::Slider { integer: true, format: |v| format!("{v:.0}"), ..Default::default() },
+            )
+            .changed()
+            {
+                run.push(("results.frame", json!({"frame": frame})));
+            }
+            let mut animate = plot.view.animate;
+            if kit::checkbox(ui, "Animate", &mut animate).backing_on_hover_text("Play the electrophoresis frames over time").changed() {
+                run.push(("results.animate", json!({"on": animate})));
+            }
+        });
+        kit::status_line(ui, &format!("t = {}", with_unit(number(at), time_unit.as_deref())), kit::StatusTone::Dim);
+    }
+    let p_shown = shown_in(Quantity::Power, ep.electric.total_power, &plot.units);
+    kit::row(ui, "Joule power", |ui| {
+        kit::text(ui, &with_unit(number(p_shown), unit_of(Quantity::Power, &plot.units).as_deref()), kit::Text::Cell);
+    });
+    let frame_idx = plot.pick.frame.unwrap_or(ep.times.len().saturating_sub(1));
+    if !ep.temperature_frames.is_empty() {
+        if let Some(tf) = ep.temperature_at_frame(frame_idx) {
+            let t_min = tf.iter().copied().fold(f64::INFINITY, f64::min);
+            let t_max = tf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if t_min.is_finite() && t_max.is_finite() {
+                let tu = unit_of(Quantity::Temperature, &plot.units);
+                let lo = shown_in(Quantity::Temperature, t_min, &plot.units);
+                let hi = shown_in(Quantity::Temperature, t_max, &plot.units);
+                kit::row(ui, "Temperature", |ui| {
+                    kit::text(ui, &format!("{} – {}", number(lo), with_unit(number(hi), tu.as_deref())), kit::Text::Cell);
+                });
+            }
+        }
+        let dt_shown = shown_in(Quantity::TemperatureDifference, ep.max_temperature_rise, &plot.units);
+        kit::row(ui, "Max Joule ΔT", |ui| {
+            kit::text(ui, &with_unit(number(dt_shown), unit_of(Quantity::TemperatureDifference, &plot.units).as_deref()), kit::Text::Cell);
+        });
+    }
+    if let Some(ph_frame) = ep.ph_at_frame(frame_idx) {
+        let ph_min = ph_frame.iter().copied().fold(f64::INFINITY, f64::min);
+        let ph_max = ph_frame.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if ph_min.is_finite() && ph_max.is_finite() {
+            kit::row(ui, "pH range", |ui| kit::text(ui, &format!("{ph_min:.2} – {ph_max:.2}"), kit::Text::Cell));
+        }
+    }
+    if let Some(min_rs) = ep.min_resolution {
+        let (status, label) = resolution_status(min_rs);
+        kit::check_status_line(ui, "fc_results_ep:min_rs", &format!("{label} (min R_s = {min_rs:.2})"), status);
+    }
+    if !ep.detectors.is_empty() {
+        electropherogram_section(ui, ep, plot, t, run);
+    }
+    if !ep.species.is_empty() {
+        separation_metrics_section(ui, ep, plot, frame_idx, run);
+    }
+    let mut open_form = None;
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if kit::button(ui, "Preview t = 0", kit::Button::Normal)
+            .backing_on_hover_text("Inspect initial sample placement, electric potential, pH and temperature without running time steps")
+            .clicked()
+        {
+            run.push(("model.electrophoresis.preview", json!({"step": plot.view.step})));
+        }
+        if kit::button(ui, "Export Assay…", kit::Button::Normal)
+            .backing_on_hover_text("Save this assay chemistry (buffer, gel, species, detectors, voltage) as a reusable template")
+            .clicked()
+        {
+            open_form = Some("model.electrophoresis.assay.export");
+        }
+        if kit::button(ui, "Run Sweep…", kit::Button::Normal)
+            .backing_on_hover_text("Sweep voltage, gel percentage, temperature, end time or geometries and compare metrics")
+            .clicked()
+        {
+            open_form = Some("solve.sweep");
+        }
+    });
+    open_form
+}
+
+/// Interactive multi-species electropherogram plot (`c_i(t)` at a virtual detector) with click/drag
+/// time scrubbing, hover readout, peak retention table, and temporal resolution verdicts.
+fn electropherogram_section(ui: &mut egui::Ui, ep: &ElectrophoresisResult, plot: &Plot, t: &Tokens, run: &mut Vec<(&'static str, Value)>) {
+    let time_unit = unit_of(Quantity::Time, &plot.units);
+    kit::section(ui, "fc_results_electropherogram", "Electropherogram", true, |ui| {
+        let state_id = ui.make_persistent_id(("fc_ep_detector", &plot.view.step));
+        let mut det_idx: usize = ui.ctx().data(|d| d.get_temp(state_id)).unwrap_or(0);
+        if det_idx >= ep.detectors.len() {
+            det_idx = 0;
+        }
+        if ep.detectors.len() > 1 {
+            let current_name = ep.detectors.get(det_idx).map_or("", |d| d.name.as_str());
+            kit::row(ui, "Detector", |ui| {
+                kit::bounded_dropdown_menu(ui, "fc_results_detector", current_name, ui.available_width(), |ui| {
+                    for (i, d) in ep.detectors.iter().enumerate() {
+                        if ui.selectable_label(i == det_idx, &d.name).clicked() {
+                            det_idx = i;
+                        }
+                    }
+                })
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(state_id, det_idx));
+        }
+        let Some(det) = ep.detectors.get(det_idx) else { return };
+        if ep.detectors.len() == 1 {
+            kit::status_line(ui, &format!("Detector {} (click plot to scrub time)", det.name), kit::StatusTone::Dim);
+        }
+        let time = |s: f64| shown_in(Quantity::Time, s, &plot.units);
+        let any_active = det.species.iter().any(|sp| sp.peak_signal > 0.0 && sp.peak_signal.is_finite());
+        let active: Vec<(usize, &fieldcraft_engine::results::DetectorSpeciesTrace)> =
+            det.species.iter().enumerate().filter(|(_, sp)| !any_active || (sp.peak_signal > 0.0 && sp.peak_signal.is_finite())).collect();
+        let lines: Vec<Line> = active
+            .iter()
+            .map(|(idx, sp)| Line { color: species_color(*idx, t), points: ep.times.iter().zip(&sp.signal).map(|(ts, y)| (time(*ts), *y)).collect() })
+            .collect();
+        let t_end = ep.times.last().copied().map_or(0.0, time);
+        let now = plot.frame().map_or(t_end, |(_, at, _)| at);
+        let (response, axes) = line_plot(ui, &lines, "t", time_unit.as_deref(), Some(now), t);
+        let scale = axes.lo.abs().max(axes.hi.abs());
+        if (response.clicked() || response.dragged())
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            run.push(("results.frame", json!({"time": axes.x_of(p.x)})));
+        }
+        if let Some(p) = response.hover_pos().filter(|p| axes.rect.contains(*p)) {
+            let hover_t = axes.x_of(p.x);
+            let nearest = ep
+                .times
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (time(*a.1) - hover_t).abs().total_cmp(&(time(*b.1) - hover_t).abs()))
+                .map_or(0, |(i, _)| i);
+            let t_at = ep.times.get(nearest).copied().map_or(hover_t, time);
+            let mut tip = vec![format!("t = {}", with_unit(number(t_at), time_unit.as_deref()))];
+            for (_, sp) in &active {
+                let v = sp.signal.get(nearest).copied().unwrap_or(0.0);
+                tip.push(format!("{}: {}", sp.name, number_in(v, scale)));
+            }
+            response.backing_on_hover_text(tip.join("\n"));
+        }
+        let k = solidcraft_theme::Tokens::get();
+        let t_head = titled("t_R", time_unit.as_deref());
+        let s_head = titled("σ_t", time_unit.as_deref());
+        let columns = [
+            kit::Column::new("Species", 1.7).flex(),
+            kit::Column::new(&t_head, 1.0).flex(),
+            kit::Column::new(&s_head, 0.9).flex(),
+            kit::Column::new("Peak", 0.9).flex(),
+        ];
+        kit::table_custom(ui, &format!("fc_results_det_{}", det.name), &columns, "", |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (idx, sp) in &active {
+                let color = species_color(*idx, t);
+                let sp_pos = ep.species.iter().position(|s| s.name == sp.name);
+                let selected = plot.view.contour == Some(Field::Concentration) && plot.view.species == sp_pos;
+                table.row(ui, &sp.name, selected, |row| {
+                    row.cell(|ui| {
+                        ui.horizontal(|ui| {
+                            let (key, _) = ui.allocate_exact_size(vec2(k.space_10, k.space_10), egui::Sense::hover());
+                            ui.painter().line_segment([key.left_center(), key.right_center()], Stroke::new(2.0, color));
+                            if ui
+                                .selectable_label(selected, &sp.name)
+                                .backing_on_hover_text("Click to contour this species in the viewport")
+                                .clicked()
+                            {
+                                run.push(("results.contour", json!({"field": "concentration", "species": sp.name})));
+                            }
+                        });
+                    });
+                    row.cell(|ui| {
+                        let txt = sp.retention_time.map_or("—".into(), |rt| number(time(rt)));
+                        kit::text(ui, &txt, kit::Text::Cell);
+                    });
+                    row.cell(|ui| {
+                        let txt = sp.temporal_spread.map_or("—".into(), |st| number(time(st)));
+                        kit::text(ui, &txt, kit::Text::Cell);
+                    });
+                    row.cell(|ui| kit::text(ui, &number_in(sp.peak_signal, scale), kit::Text::Cell));
+                });
+            }
+        });
+        for tr in &det.temporal_resolutions {
+            let (status, _) = resolution_status(tr.resolution);
+            kit::check_status_line(
+                ui,
+                &format!("fc_results_det_rs:{}:{}:{}", det.name, tr.species_a, tr.species_b),
+                &format!("{} / {}: R_s,t = {:.2}", tr.species_a, tr.species_b, tr.resolution),
+                status,
+            );
+        }
+    });
+}
+
+/// Separation metrics table (per-species position, spread, enrichment/plates/elution) and
+/// adjacent-pair spatial resolution verdicts.
+fn separation_metrics_section(ui: &mut egui::Ui, ep: &ElectrophoresisResult, plot: &Plot, frame_idx: usize, run: &mut Vec<(&'static str, Value)>) {
+    let len_unit = unit_of(Quantity::Length, &plot.units);
+    kit::section(ui, "fc_results_sep_metrics", "Separation metrics", true, |ui| {
+        let x_head = titled("x", len_unit.as_deref());
+        let s_head = titled("σ", len_unit.as_deref());
+        let columns = [
+            kit::Column::new("Species", 1.6).flex(),
+            kit::Column::new(&x_head, 0.95).flex(),
+            kit::Column::new(&s_head, 0.9).flex(),
+            kit::Column::new("Metric", 1.15).flex(),
+        ];
+        kit::table_custom(ui, "fc_results_ep_species", &columns, "", |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (idx, sp) in ep.species.iter().enumerate() {
+                let selected = plot.view.contour == Some(Field::Concentration) && plot.view.species == Some(idx);
+                let x_txt = sp.centroid_history.get(frame_idx).map_or("—".into(), |c| number(shown_in(Quantity::Length, c[0], &plot.units)));
+                let s_txt = sp.spread_history.get(frame_idx).map_or("—".into(), |s| number(shown_in(Quantity::Length, s[0], &plot.units)));
+                let eluted_pct = if sp.total_eluted > 0.0
+                    && let Some(&m0) = sp.mass_history.first()
+                    && m0 > 0.0
+                {
+                    Some((100.0 * sp.total_eluted / m0).clamp(0.0, 100.0))
+                } else {
+                    None
+                };
+                let metric = if let Some(pct) = eluted_pct {
+                    format!("{pct:.0}% out")
+                } else if sp.enrichment_factor > 1.05 {
+                    format!("{:.1}× peak", sp.enrichment_factor)
+                } else if sp.plate_count.is_finite() && sp.plate_count >= 1.0 {
+                    format!("N {}", count(sp.plate_count.round() as u64))
+                } else {
+                    "—".into()
+                };
+                let mut tip_lines = vec![format!("Peak concentration: {}", number(sp.peak_concentration))];
+                if sp.enrichment_factor > 0.0 && sp.enrichment_factor.is_finite() {
+                    tip_lines.push(format!("Enrichment: {:.2}×", sp.enrichment_factor));
+                }
+                if sp.compression_ratio > 0.0 && sp.compression_ratio.is_finite() {
+                    tip_lines.push(format!("Compression (σ₀/σ): {:.2}×", sp.compression_ratio));
+                }
+                if sp.plate_count >= 1.0 && sp.plate_count.is_finite() {
+                    tip_lines.push(format!("Theoretical plates N: {}", count(sp.plate_count.round() as u64)));
+                }
+                if let Some(pct) = eluted_pct {
+                    tip_lines.push(format!("Eluted: {pct:.1}%"));
+                }
+                tip_lines.push("Click to contour this species in the viewport".into());
+                let tip = tip_lines.join("\n");
+                table.row(ui, &sp.name, selected, |row| {
+                    row.cell(|ui| {
+                        if ui.selectable_label(selected, &sp.name).backing_on_hover_text(&tip).clicked() {
+                            run.push(("results.contour", json!({"field": "concentration", "species": sp.name})));
+                        }
+                    });
+                    row.cell(|ui| kit::text(ui, &x_txt, kit::Text::Cell));
+                    row.cell(|ui| kit::text(ui, &s_txt, kit::Text::Cell));
+                    row.cell(|ui| kit::text(ui, &metric, kit::Text::Cell).backing_on_hover_text(&tip));
+                });
+            }
+        });
+        if !ep.resolutions.is_empty() {
+            ui.add_space(4.0);
+            kit::text(ui, "Pairwise resolution", kit::Text::Heading("fc_results_ep_resolutions"));
+            let dx_head = titled("Δx", len_unit.as_deref());
+            let rcols = [kit::Column::new("Pair", 1.8).flex(), kit::Column::new(&dx_head, 0.9).flex(), kit::Column::new("R_s", 1.1).flex()];
+            kit::table_custom(ui, "fc_results_ep_res_table", &rcols, "", |ui, table| {
+                table.headers(ui, |_, _| false);
+                for br in &ep.resolutions {
+                    let pair = format!("{} / {}", br.species_a, br.species_b);
+                    let dx = number(shown_in(Quantity::Length, br.separation, &plot.units));
+                    let (status, _) = resolution_status(br.resolution);
+                    table.row(ui, &pair, false, |row| {
+                        row.cell(|ui| kit::text(ui, &pair, kit::Text::Cell));
+                        row.cell(|ui| kit::text(ui, &dx, kit::Text::Cell));
+                        row.cell(|ui| {
+                            kit::check_status_line(ui, &format!("fc_results_ep_rs:{pair}"), &format!("{:.2}", br.resolution), status);
+                        });
+                    });
+                }
+            });
+        }
+    });
+}
+
 /// A line of a plot: its colour and its (x, y) points (those not finite are left out).
 struct Line {
     color: Color32,
@@ -1068,6 +1307,14 @@ pub fn xy_options(s: &fieldcraft_engine::Session, r: &fieldcraft_engine::StepRes
                     .iter()
                     .map(|q| (format!("History node {node}: {}", q.replace('_', " ")), json!({"history_node": node, "quantity": q}), None)),
             );
+        }
+    }
+    if let Kind::Electrophoresis(ep) = r.kind() {
+        for det in &ep.detectors {
+            out.push((format!("Detector {}: total signal", det.name), json!({"detector": det.name}), None));
+            for sp in &det.species {
+                out.push((format!("Detector {}: {}", det.name, sp.name), json!({"detector": det.name, "species": sp.name}), None));
+            }
         }
     }
     let linear = matches!(r.kind(), Kind::Static(st) if st.nonlinear.is_none());
@@ -1715,5 +1962,22 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "use the kit's rows, tables, fields, dividers, buttons and theme tokens: {bad:#?}");
+    }
+
+    #[test]
+    fn electrophoresis_results_panel_draws_electropherogram_and_metrics() {
+        let mut app = ModelApp::new(fieldcraft_engine::Session::default());
+        app.run("file.sample", json!({"name": "dna-ladder"})).unwrap();
+        app.run("solve.electrophoresis", json!({"step": "DNA_100bp_Run"})).unwrap();
+        let plot = app.plot().unwrap();
+        let options = xy_options(&app.session, &plot.result);
+        assert!(options.iter().any(|(label, ..)| label == "Detector lif_22mm: total signal"), "options: {options:?}");
+        assert!(options.iter().any(|(label, ..)| label == "Detector lif_22mm: dna_100bp"), "options: {options:?}");
+        let ctx = egui::Context::default();
+        let t = Tokens::get(true);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.allocate_ui(vec2(320.0, 2000.0), |ui| controls(&mut app, &plot, ui, &t));
+        });
+        out.textures_delta.clear();
     }
 }
