@@ -428,23 +428,39 @@ pub fn agarose_pore_radius_nm(gel_percent: f64) -> f64 {
     72.0 * libm::pow(gel_percent, -0.7)
 }
 
-/// Estimate translational diffusivity D (m²/s) of dsDNA in agarose at `temperature` (K) via
-/// Stokes–Einstein free diffusivity reduced by the gel obstruction ratio |μ/μ₀| (Pluen et al.
-/// 1999; Lukacs et al. 2000).
-pub fn dna_agarose_diffusivity(base_pairs: f64, gel_percent: f64, temperature: f64) -> f64 {
+/// Free-solution translational diffusivity D₀ (m²/s) of double-stranded DNA at `temperature` (K).
+///
+/// Combines the rigid-cylinder formula of Tirado & García de la Torre (*J. Chem. Phys.*
+/// 71:2581–2587, 1979; hydrated B-DNA diameter d = 2.6 nm, rise 0.34 nm/bp) for short stiff rods
+/// (L ≲ persistence length) with the Kratky–Porod / Zimm wormlike-chain Stokes–Einstein relation
+/// (R_h ≈ 0.66 R_g) for flexible chains (Lukacs et al., *J. Biol. Chem.* 275:1625, 2000;
+/// Nkodo et al., *Electrophoresis* 22:2424, 2001).
+pub fn dna_free_diffusivity(base_pairs: f64, temperature: f64) -> f64 {
+    let l_nm = 0.34 * base_pairs;
+    let d_nm = 2.6;
+    let p = (l_nm / d_nm).max(1.5);
+    let nu = 0.312 + 0.565 / p - 0.100 / (p * p);
+    let l_m = l_nm * 1.0e-9; // unit-factors: nm to m for DNA contour length
+    let d_rod = BOLTZMANN * temperature * (libm::log(p) + nu) / (3.0 * std::f64::consts::PI * WATER_VISCOSITY_25C * l_m);
+
     let rg_m = dna_radius_of_gyration_nm(base_pairs) * 1.0e-9; // unit-factors: nm to m for WLC R_g
-    // Hydrodynamic radius R_h ≈ 0.66 R_g (Zimm coil) with a short-rod lower bound of 1.5 nm.
     let rh_m = (0.66 * rg_m).max(1.5e-9);
-    let d0 = BOLTZMANN * temperature / (6.0 * std::f64::consts::PI * WATER_VISCOSITY_25C * rh_m);
+    let d_coil = BOLTZMANN * temperature / (6.0 * std::f64::consts::PI * WATER_VISCOSITY_25C * rh_m);
+    if l_nm < 100.0 { d_rod.min(d_coil) } else { d_coil }
+}
+
+/// Estimate translational diffusivity D (m²/s) of dsDNA in agarose at `temperature` (K) via
+/// free-solution diffusivity reduced by the gel obstruction ratio |μ/μ₀| (Pluen et al. 1999;
+/// Lukacs et al. 2000).
+pub fn dna_agarose_diffusivity(base_pairs: f64, gel_percent: f64, temperature: f64) -> f64 {
+    let d0 = dna_free_diffusivity(base_pairs, temperature);
     let mu_ratio = (MobilityLaw::DnaAgarose { base_pairs, gel_percent, mu0: DNA_FREE_MOBILITY }.evaluate(0.0) / DNA_FREE_MOBILITY).abs();
     (d0 * mu_ratio).max(1.0e-13)
 }
 
 /// Estimate translational diffusivity D (m²/s) of dsDNA in native PAGE at `temperature` (K).
 pub fn dna_page_diffusivity(base_pairs: f64, total_percent: f64, temperature: f64) -> f64 {
-    let rg_m = dna_radius_of_gyration_nm(base_pairs) * 1.0e-9; // unit-factors: nm to m for WLC R_g
-    let rh_m = (0.66 * rg_m).max(1.5e-9);
-    let d0 = BOLTZMANN * temperature / (6.0 * std::f64::consts::PI * WATER_VISCOSITY_25C * rh_m);
+    let d0 = dna_free_diffusivity(base_pairs, temperature);
     let mu_ratio = (MobilityLaw::DnaPage { base_pairs, total_percent, mu0: DNA_FREE_MOBILITY }.evaluate(0.0) / DNA_FREE_MOBILITY).abs();
     (d0 * mu_ratio).max(1.0e-13)
 }
@@ -1643,5 +1659,23 @@ mod tests {
         // Hostile bounds rejected cleanly without panicking.
         assert!(InitialConcentration::PotentialBand { fraction: 1.5, sigma: 0.02, amplitude: 1.0, background: 0.0 }.validate().is_err());
         assert!(ThermalCoupling { conductivity_temp_coeff: -0.1, ..ThermalCoupling::default() }.validate().is_err());
+    }
+
+    #[test]
+    fn dna_free_diffusivity_matches_rod_and_coil_regimes() {
+        let mut prev = f64::INFINITY;
+        for bp in [20.0, 50.0, 100.0, 300.0, 1000.0, 3000.0] {
+            let d = dna_free_diffusivity(bp, REFERENCE_TEMPERATURE);
+            assert!(d > 0.0 && d < prev, "D0({bp} bp) = {d:.3e} not strictly decreasing below {prev:.3e}");
+            prev = d;
+        }
+        // Short 20 bp rod: Tirado–García de la Torre gives ~1.06e-10 m²/s (Lukacs et al. 2000: ~1.05e-10).
+        let d20 = dna_free_diffusivity(20.0, REFERENCE_TEMPERATURE);
+        assert!((0.9e-10..=1.2e-10).contains(&d20), "20 bp D0 = {d20:.3e}");
+        // 100 bp: ~3.5–4.5e-11 m²/s; 1000 bp: ~5.5–7.0e-12 m²/s.
+        let d100 = dna_free_diffusivity(100.0, REFERENCE_TEMPERATURE);
+        assert!((3.0e-11..=4.5e-11).contains(&d100), "100 bp D0 = {d100:.3e}");
+        let d1000 = dna_free_diffusivity(1000.0, REFERENCE_TEMPERATURE);
+        assert!((5.0e-12..=7.5e-12).contains(&d1000), "1000 bp D0 = {d1000:.3e}");
     }
 }

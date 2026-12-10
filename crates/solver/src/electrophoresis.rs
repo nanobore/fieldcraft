@@ -34,7 +34,7 @@ use fieldcraft_fem::{DofLayout, DofSet};
 use fieldcraft_model::{
     BoundaryCondition, CouplingMode, Detector, DetectorKind, ELECTRIC_POTENTIAL_DOF, Electrophoresis, ElementEdge, ElementFace, ElementKind, FARADAY,
     H_PLUS_DIFFUSIVITY, H_PLUS_MOBILITY, InitialConcentration, Load, Model, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, Procedure, Resolved,
-    SectionKind, Species, Step, TEMPERATURE_DOF, ThermalCoupling, solve_local_ph, water_ions,
+    SectionKind, Species, Step, TEMPERATURE_DOF, ThermalCoupling, TimeIntegrator, solve_local_ph, water_ions,
 };
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
@@ -1760,7 +1760,13 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
     })
 }
 
-fn frame_schedule(ep: &Electrophoresis, n_nodes: usize) -> (usize, f64, f64, Vec<usize>, Vec<f64>) {
+/// TR-BDF2 constants (Bank et al. 1985; Hosea & Shampine 1996): γ = 2 − √2, α = γ / 2.
+const TR_BDF2_GAMMA: f64 = 2.0 - std::f64::consts::SQRT_2;
+const TR_BDF2_ALPHA: f64 = 0.5 * TR_BDF2_GAMMA;
+const TR_BDF2_W1: f64 = 1.0 / (TR_BDF2_GAMMA * (2.0 - TR_BDF2_GAMMA));
+const TR_BDF2_W0: f64 = 1.0 - TR_BDF2_W1;
+
+fn frame_schedule(ep: &Electrophoresis, n_nodes: usize) -> (usize, f64, f64, TimeIntegrator, Vec<usize>, Vec<f64>) {
     if let Some(tr) = ep.transient {
         let n_inc = (tr.end_time / tr.increment).ceil().max(1.0) as usize;
         let dt = tr.end_time / n_inc as f64;
@@ -1778,9 +1784,9 @@ fn frame_schedule(ep: &Electrophoresis, n_nodes: usize) -> (usize, f64, f64, Vec
         }
         let kept: Vec<usize> = keep.into_iter().collect();
         let times: Vec<f64> = kept.iter().map(|&k| k as f64 * dt).collect();
-        (n_inc, dt, tr.theta, kept, times)
+        (n_inc, dt, tr.theta, tr.integrator, kept, times)
     } else {
-        (0usize, 0.0, 1.0, vec![0usize], vec![0.0])
+        (0usize, 0.0, 1.0, TimeIntegrator::Theta, vec![0usize], vec![0.0])
     }
 }
 
@@ -1811,7 +1817,7 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
     let weights = mesh.nodal_weights()?;
     let n_nodes = mesh.labels.len();
     let transport_layout = DofLayout::uniform(mesh.labels.iter().copied(), DofSet::CONCENTRATION);
-    let (n_increments, dt, theta, frame_indices, times) = frame_schedule(ep, n_nodes);
+    let (n_increments, dt, theta, integrator, frame_indices, times) = frame_schedule(ep, n_nodes);
     let phi_norm = normalized_potential(&electric.potential);
     let mut dist_cache: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut detector_tracker = DetectorTracker::new(&ep.detectors, &ep.species, &mesh, &resolved, frame_indices.len())?;
@@ -1903,7 +1909,7 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             detector_tracker.sample_species(sp_idx, 0.0, &c_sol, true, true);
             vec![c_sol]
         } else {
-            // Transient θ-method: (M + θ Δt A) c^{n+1} = (M − (1 − θ) Δt A) c^n + Δt f.
+            // Transient integration: θ-method or L-stable 2nd-order BDF2 (with backward-Euler step 1).
             let mut c = evaluate_species_initial(&mesh, &resolved, sp, &mut dist_cache, phi_norm.as_deref())?;
             // Enforce t = 0 prescribed values on initial state.
             let mut cur_prescribed = prescribed.clone();
@@ -1918,12 +1924,18 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
                 }
             }
 
-            // Build L = M + θ Δt A and R = M - (1 - θ) Δt A once.
-            let lhs = m_mat.add_scaled(theta * dt, &a_mat)?;
-            let rhs_mat = m_mat.add_scaled(-(1.0 - theta) * dt, &a_mat)?;
-
-            let free_sys = FreeSystem::build(&lhs, &prescribed);
-            let precond = if free_sys.a_ff.n > 0 { Some(Preconditioner::ilu0(&free_sys.a_ff)?) } else { None };
+            let (lhs_main, rhs_explicit, lhs_be_opt) = match integrator {
+                TimeIntegrator::Theta => (m_mat.add_scaled(theta * dt, &a_mat)?, Some(m_mat.add_scaled(-(1.0 - theta) * dt, &a_mat)?), None),
+                TimeIntegrator::Bdf2 => (m_mat.add_scaled((2.0 / 3.0) * dt, &a_mat)?, None, Some(m_mat.add_scaled(dt, &a_mat)?)),
+                TimeIntegrator::TrBdf2 => (m_mat.add_scaled(TR_BDF2_ALPHA * dt, &a_mat)?, Some(m_mat.add_scaled(-TR_BDF2_ALPHA * dt, &a_mat)?), None),
+            };
+            let free_main = FreeSystem::build(&lhs_main, &prescribed);
+            let pre_main = if free_main.a_ff.n > 0 { Some(Preconditioner::ilu0(&free_main.a_ff)?) } else { None };
+            let free_be = lhs_be_opt.as_ref().map(|l| FreeSystem::build(l, &prescribed));
+            let pre_be = match &free_be {
+                Some(fs) if fs.a_ff.n > 0 => Some(Preconditioner::ilu0(&fs.a_ff)?),
+                _ => None,
+            };
 
             let mut recorded = Vec::with_capacity(frame_indices.len());
             let mut next_frame = 0usize;
@@ -1937,43 +1949,156 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             }
 
             let mut rc = vec![0.0; n_nodes];
-            let mut x_f: Vec<f64> = free_sys.free_to_node.iter().map(|&i| c.get(i).copied().unwrap_or(0.0)).collect();
+            let mut c_hist = vec![0.0; n_nodes];
+            let mut c_prev = c.clone();
+            let mut x_f: Vec<f64> = free_main.free_to_node.iter().map(|&i| c.get(i).copied().unwrap_or(0.0)).collect();
 
             for step_k in 1..=n_increments {
                 fieldcraft_model::progress::check().map_err(Error::Model)?;
                 let t_prev = (step_k - 1) as f64 * dt;
                 let t_next = step_k as f64 * dt;
 
-                // Evaluate prescribed values at t_next.
-                if !bc_amplitudes.is_empty() {
-                    cur_prescribed.clone_from(&prescribed);
-                    for &(idx, amp, base) in &bc_amplitudes {
-                        if let Some(slot) = cur_prescribed.get_mut(idx) {
-                            *slot = Some(base * amp.value(t_next));
+                // Evaluate prescribed values at t_next (updated again for t_star inside TR-BDF2).
+                let eval_prescribed_at = |t_eval: f64, dst: &mut Vec<Option<f64>>| {
+                    if !bc_amplitudes.is_empty() {
+                        dst.clone_from(&prescribed);
+                        for &(idx, amp, base) in &bc_amplitudes {
+                            if let Some(slot) = dst.get_mut(idx) {
+                                *slot = Some(base * amp.value(t_eval));
+                            }
                         }
                     }
-                }
+                };
 
-                // R c^n + Δt (θ f^{n+1} + (1 - θ) f^n).
-                rhs_mat.mul(&c, &mut rc);
-                for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
-                    *rci += dt * bf;
-                }
-                for (amp, vec_f) in &scaled_fluxes {
-                    let scale = dt * (theta * amp.value(t_next) + (1.0 - theta) * amp.value(t_prev));
-                    for (rci, &vf) in rc.iter_mut().zip(vec_f) {
-                        *rci += scale * vf;
+                let (c_next, flux_star_opt) = match integrator {
+                    TimeIntegrator::Theta => {
+                        eval_prescribed_at(t_next, &mut cur_prescribed);
+                        if let Some(rhs_mat) = &rhs_explicit {
+                            rhs_mat.mul(&c, &mut rc);
+                        }
+                        for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
+                            *rci += dt * bf;
+                        }
+                        for (amp, vec_f) in &scaled_fluxes {
+                            let scale = dt * (theta * amp.value(t_next) + (1.0 - theta) * amp.value(t_prev));
+                            for (rci, &vf) in rc.iter_mut().zip(vec_f) {
+                                *rci += scale * vf;
+                            }
+                        }
+                        if let Some(pre) = &pre_main {
+                            let b_f = free_main.reduced_rhs(&lhs_main, &rc, &cur_prescribed);
+                            let stats = solve_gmres(&free_main.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                            total_iters += stats.iterations;
+                        }
+                        (free_main.expand(&x_f, &cur_prescribed), None)
                     }
-                }
+                    TimeIntegrator::Bdf2 if step_k == 1 => {
+                        eval_prescribed_at(t_next, &mut cur_prescribed);
+                        // Backward-Euler bootstrap step (O(dt²) local error preserves global 2nd order).
+                        m_mat.mul(&c, &mut rc);
+                        for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
+                            *rci += dt * bf;
+                        }
+                        for (amp, vec_f) in &scaled_fluxes {
+                            let scale = dt * amp.value(t_next);
+                            for (rci, &vf) in rc.iter_mut().zip(vec_f) {
+                                *rci += scale * vf;
+                            }
+                        }
+                        let c1 = if let (Some(lhs_be), Some(fs_be)) = (&lhs_be_opt, &free_be) {
+                            if let Some(pre) = &pre_be {
+                                let b_f = fs_be.reduced_rhs(lhs_be, &rc, &cur_prescribed);
+                                let stats = solve_gmres(&fs_be.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                                total_iters += stats.iterations;
+                            }
+                            fs_be.expand(&x_f, &cur_prescribed)
+                        } else {
+                            c.clone()
+                        };
+                        (c1, None)
+                    }
+                    TimeIntegrator::Bdf2 => {
+                        eval_prescribed_at(t_next, &mut cur_prescribed);
+                        // BDF2: (M + (2/3) Δt A) c^{n+1} = M ((4/3) c^n - (1/3) c^{n-1}) + (2/3) Δt f^{n+1}.
+                        for ((ch, &cn), &cnm1) in c_hist.iter_mut().zip(&c).zip(&c_prev) {
+                            *ch = (4.0 / 3.0) * cn - (1.0 / 3.0) * cnm1;
+                        }
+                        m_mat.mul(&c_hist, &mut rc);
+                        let f_scale = (2.0 / 3.0) * dt;
+                        for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
+                            *rci += f_scale * bf;
+                        }
+                        for (amp, vec_f) in &scaled_fluxes {
+                            let scale = f_scale * amp.value(t_next);
+                            for (rci, &vf) in rc.iter_mut().zip(vec_f) {
+                                *rci += scale * vf;
+                            }
+                        }
+                        if let Some(pre) = &pre_main {
+                            let b_f = free_main.reduced_rhs(&lhs_main, &rc, &cur_prescribed);
+                            let stats = solve_gmres(&free_main.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                            total_iters += stats.iterations;
+                        }
+                        (free_main.expand(&x_f, &cur_prescribed), None)
+                    }
+                    TimeIntegrator::TrBdf2 => {
+                        let t_star = t_prev + TR_BDF2_GAMMA * dt;
+                        // Stage 1 (TR to t_star): (M + α Δt A) c* = (M - α Δt A) c^n + α Δt (f^n + f*).
+                        eval_prescribed_at(t_star, &mut cur_prescribed);
+                        if let Some(rhs_mat) = &rhs_explicit {
+                            rhs_mat.mul(&c, &mut rc);
+                        }
+                        let f_s1 = TR_BDF2_GAMMA * dt;
+                        for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
+                            *rci += f_s1 * bf;
+                        }
+                        for (amp, vec_f) in &scaled_fluxes {
+                            let scale = TR_BDF2_ALPHA * dt * (amp.value(t_prev) + amp.value(t_star));
+                            for (rci, &vf) in rc.iter_mut().zip(vec_f) {
+                                *rci += scale * vf;
+                            }
+                        }
+                        if let Some(pre) = &pre_main {
+                            let b_f = free_main.reduced_rhs(&lhs_main, &rc, &cur_prescribed);
+                            let stats = solve_gmres(&free_main.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                            total_iters += stats.iterations;
+                        }
+                        let c_star = free_main.expand(&x_f, &cur_prescribed);
+                        let f_star = dot_slice(&outflow_w, &c_star);
 
-                if let Some(pre) = &precond {
-                    let b_f = free_sys.reduced_rhs(&lhs, &rc, &cur_prescribed);
-                    let stats = solve_gmres(&free_sys.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
-                    total_iters += stats.iterations;
-                }
-                c = free_sys.expand(&x_f, &cur_prescribed);
+                        // Stage 2 (BDF2 to t_next): (M + α Δt A) c^{n+1} = M (w1 c* + w0 c^n) + α Δt f^{n+1}.
+                        eval_prescribed_at(t_next, &mut cur_prescribed);
+                        for ((ch, &cs), &cn) in c_hist.iter_mut().zip(&c_star).zip(&c) {
+                            *ch = TR_BDF2_W1 * cs + TR_BDF2_W0 * cn;
+                        }
+                        m_mat.mul(&c_hist, &mut rc);
+                        let f_s2 = TR_BDF2_ALPHA * dt;
+                        for (rci, &bf) in rc.iter_mut().zip(&base_flux) {
+                            *rci += f_s2 * bf;
+                        }
+                        for (amp, vec_f) in &scaled_fluxes {
+                            let scale = f_s2 * amp.value(t_next);
+                            for (rci, &vf) in rc.iter_mut().zip(vec_f) {
+                                *rci += scale * vf;
+                            }
+                        }
+                        if let Some(pre) = &pre_main {
+                            let b_f = free_main.reduced_rhs(&lhs_main, &rc, &cur_prescribed);
+                            let stats = solve_gmres(&free_main.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                            total_iters += stats.iterations;
+                        }
+                        (free_main.expand(&x_f, &cur_prescribed), Some(f_star))
+                    }
+                };
+                c_prev = c;
+                c = c_next;
                 let flux_next = dot_slice(&outflow_w, &c);
-                total_eluted += dt * (theta * flux_next + (1.0 - theta) * flux_prev);
+                if let Some(f_star) = flux_star_opt {
+                    total_eluted += 0.5 * TR_BDF2_GAMMA * dt * (flux_prev + f_star) + 0.5 * (1.0 - TR_BDF2_GAMMA) * dt * (f_star + flux_next);
+                } else {
+                    let out_w = if integrator == TimeIntegrator::Bdf2 { 0.5 } else { theta };
+                    total_eluted += dt * (out_w * flux_next + (1.0 - out_w) * flux_prev);
+                }
                 flux_prev = flux_next;
 
                 let rec = frame_indices.get(next_frame) == Some(&step_k);
@@ -2028,7 +2153,7 @@ fn solve_electrophoresis_coupled(
     let graph = mesh.graph();
     let weights = mesh.nodal_weights()?;
     let transport_layout = DofLayout::uniform(mesh.labels.iter().copied(), DofSet::CONCENTRATION);
-    let (n_increments, dt, theta, frame_indices, times) = frame_schedule(ep, n_nodes);
+    let (n_increments, dt, theta, integrator, frame_indices, times) = frame_schedule(ep, n_nodes);
 
     let (dilute_mode, counter_ion_idx, buffer_eq, diffusion_potential, use_bg_sigma) = match &ep.coupling {
         CouplingMode::Dilute => (true, None, false, false, true),
@@ -2605,159 +2730,220 @@ fn solve_electrophoresis_coupled(
         let mut cur_prescribed = sp_prescribed.clone();
         let mut ac_prev = vec![0.0; n_nodes];
         let mut mc_prev = vec![0.0; n_nodes];
+        let mut c_hist = vec![0.0; n_nodes];
+        let mut c_prev2_step: Option<Vec<Vec<f64>>> = None;
+        let n_stages = if integrator == TimeIntegrator::TrBdf2 { 2usize } else { 1usize };
 
         for step_k in 1..=n_increments {
             fieldcraft_model::progress::check().map_err(Error::Model)?;
             let t_prev = (step_k - 1) as f64 * dt;
             let t_next = step_k as f64 * dt;
+            let c_inc_start = c_cur.clone();
+            let t_inc_start = temp_cur.clone();
+            let f_q_inc_start = f_q_prev.clone();
 
-            // Evaluate t_next prescribed BCs and explicit (1 - θ) A^n c^n terms once per increment.
-            let mut explicit_rhs: Vec<Vec<f64>> = vec![Vec::new(); n_species];
-            for s in 0..n_species {
-                if counter_ion_idx == Some(s) {
-                    continue;
-                }
-                if let (Some(amps), Some(base_p), Some(cur_p)) = (sp_bc_amps.get(s), sp_prescribed.get(s), cur_prescribed.get_mut(s))
-                    && !amps.is_empty()
-                {
-                    cur_p.clone_from(base_p);
-                    for &(idx, amp, base) in amps {
-                        if let Some(slot) = cur_p.get_mut(idx) {
-                            *slot = Some(base * amp.value(t_next));
+            for stage in 0..n_stages {
+                let (t_st_prev, t_st_next, dt_lhs, dt_exp, f_w_prev, f_w_next, hist_blend) = match integrator {
+                    TimeIntegrator::Theta => (t_prev, t_next, theta * dt, (1.0 - theta) * dt, (1.0 - theta) * dt, theta * dt, None),
+                    TimeIntegrator::Bdf2 => {
+                        if step_k >= 2 && c_prev2_step.is_some() {
+                            (t_prev, t_next, (2.0 / 3.0) * dt, 0.0, 0.0, (2.0 / 3.0) * dt, Some((4.0 / 3.0, -1.0 / 3.0)))
+                        } else {
+                            (t_prev, t_next, dt, 0.0, 0.0, dt, None)
                         }
                     }
-                }
-                let mut rhs_extra = vec![0.0; n_nodes];
-                if theta < 1.0
-                    && let (Some(Some(a_prev)), Some(c_p)) = (prev_a.get(s), c_cur.get(s))
-                {
-                    a_prev.mul(c_p, &mut ac_prev);
-                    let w_exp = -(1.0 - theta) * dt;
-                    for (r, &ac) in rhs_extra.iter_mut().zip(&ac_prev) {
-                        *r += w_exp * ac;
-                    }
-                }
-                if let Some(bf) = sp_base_flux.get(s) {
-                    for (r, &b) in rhs_extra.iter_mut().zip(bf) {
-                        *r += dt * b;
-                    }
-                }
-                if let Some(sf) = sp_scaled_flux.get(s) {
-                    for (amp, vec_f) in sf {
-                        let scale = dt * (theta * amp.value(t_next) + (1.0 - theta) * amp.value(t_prev));
-                        for (r, &vf) in rhs_extra.iter_mut().zip(vec_f) {
-                            *r += scale * vf;
+                    TimeIntegrator::TrBdf2 => {
+                        let t_star = t_prev + TR_BDF2_GAMMA * dt;
+                        if stage == 0 {
+                            // Stage 1: trapezoidal over γ Δt.
+                            (t_prev, t_star, TR_BDF2_ALPHA * dt, TR_BDF2_ALPHA * dt, TR_BDF2_ALPHA * dt, TR_BDF2_ALPHA * dt, None)
+                        } else {
+                            // Stage 2: BDF2 over (1 − γ) Δt blending c* and c^n.
+                            (t_star, t_next, TR_BDF2_ALPHA * dt, 0.0, 0.0, TR_BDF2_ALPHA * dt, Some((TR_BDF2_W1, TR_BDF2_W0)))
                         }
                     }
-                }
-                if let Some(slot) = explicit_rhs.get_mut(s) {
-                    *slot = rhs_extra;
-                }
-            }
+                };
 
-            let c_prev_step = c_cur.clone();
-            let t_prev_step = temp_cur.clone();
-            let mut last_a: Vec<Option<Csr<f64>>> = vec![None; n_species];
-            let mut last_fw: Vec<Vec<f64>> = vec![vec![0.0; n_nodes]; n_species];
-            let mut last_fq = f_q_prev.clone();
-            let mut step_converged = false;
-
-            for iter in 0..ep.nonlinear.max_iterations {
-                fieldcraft_model::progress::check().map_err(Error::Model)?;
-                total_picard += 1;
-                let phi_old = phi_cur.clone();
-                let c_old = c_cur.clone();
-                let t_old = temp_cur.clone();
-                let mut max_dc = 0.0f64;
-                let mut max_dt = 0.0f64;
-
-                if let (Some(ts), Some(tc)) = (&thermal_sys, thermal_cfg) {
-                    let f_q = ThermalSystem::joule_rhs(mesh, &nodal_sigma, &phi_cur)?;
-                    let t_new = ts.solve(&t_prev_step, &f_q_prev, &f_q)?;
-                    let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
-                    let t_scale = tc.reference_temperature.max(1.0);
-                    for ((dst, &p), &nw) in temp_cur.iter_mut().zip(&t_old).zip(&t_new) {
-                        let upd = (1.0 - omega) * p + omega * nw;
-                        let rel = (upd - p).abs() / t_scale;
-                        if rel > max_dt {
-                            max_dt = rel;
-                        }
-                        *dst = upd;
-                    }
-                    last_fq = f_q;
-                }
-
+                // Evaluate stage-end prescribed BCs and explicit RHS terms once per stage.
+                let mut explicit_rhs: Vec<Vec<f64>> = vec![Vec::new(); n_species];
                 for s in 0..n_species {
                     if counter_ion_idx == Some(s) {
                         continue;
                     }
-                    let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-                    let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
-                    // Mass-conserving θ-method: (M^{n+1} + θ Δt A^{n+1}) c^{n+1} = M^{n+1} c^n - (1 - θ) Δt A^n c^n + Δt f.
-                    let lhs = m_mat.add_scaled(theta * dt, &a_mat)?;
-                    let c_n = c_prev_step.get(s).map(Vec::as_slice).unwrap_or_default();
-                    m_mat.mul(c_n, &mut mc_prev);
-                    let extra = explicit_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
-                    for (m_val, &e_val) in mc_prev.iter_mut().zip(extra) {
-                        *m_val += e_val;
-                    }
-                    let prescribed = cur_prescribed.get(s).map(Vec::as_slice).unwrap_or_default();
-                    let free_sys = FreeSystem::build(&lhs, prescribed);
-                    let c_new = if free_sys.a_ff.n == 0 {
-                        free_sys.expand(&[], prescribed)
-                    } else {
-                        let precond = Preconditioner::ilu0(&free_sys.a_ff)?;
-                        let b_f = free_sys.reduced_rhs(&lhs, &mc_prev, prescribed);
-                        let mut x_f: Vec<f64> =
-                            free_sys.free_to_node.iter().map(|&i| c_cur.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
-                        let stats = solve_gmres(&free_sys.a_ff, &precond, &b_f, &mut x_f, gmres_opts)?;
-                        if let Some(it) = total_gmres.get_mut(s) {
-                            *it += stats.iterations;
-                        }
-                        free_sys.expand(&x_f, prescribed)
-                    };
-
-                    let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
-                    let scale = c_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
-                    if let (Some(dst), Some(prev)) = (c_cur.get_mut(s), c_old.get(s)) {
-                        for ((d, &p), &nw) in dst.iter_mut().zip(prev).zip(&c_new) {
-                            let upd = (1.0 - omega) * p + omega * nw;
-                            let rel = (upd - p).abs() / scale;
-                            if rel > max_dc {
-                                max_dc = rel;
+                    if let (Some(amps), Some(base_p), Some(cur_p)) = (sp_bc_amps.get(s), sp_prescribed.get(s), cur_prescribed.get_mut(s))
+                        && !amps.is_empty()
+                    {
+                        cur_p.clone_from(base_p);
+                        for &(idx, amp, base) in amps {
+                            if let Some(slot) = cur_p.get_mut(idx) {
+                                *slot = Some(base * amp.value(t_st_next));
                             }
-                            *d = upd;
                         }
                     }
-                    if let Some(slot) = last_a.get_mut(s) {
-                        *slot = Some(a_mat);
+                    let mut rhs_extra = vec![0.0; n_nodes];
+                    if dt_exp > 0.0
+                        && let (Some(Some(a_prev)), Some(c_p)) = (prev_a.get(s), c_cur.get(s))
+                    {
+                        a_prev.mul(c_p, &mut ac_prev);
+                        for (r, &ac) in rhs_extra.iter_mut().zip(&ac_prev) {
+                            *r -= dt_exp * ac;
+                        }
                     }
-                    if let Some(slot) = last_fw.get_mut(s) {
-                        *slot = fw;
+                    let f_base_scale = f_w_prev + f_w_next;
+                    if let Some(bf) = sp_base_flux.get(s) {
+                        for (r, &b) in rhs_extra.iter_mut().zip(bf) {
+                            *r += f_base_scale * b;
+                        }
+                    }
+                    if let Some(sf) = sp_scaled_flux.get(s) {
+                        for (amp, vec_f) in sf {
+                            let scale = f_w_next * amp.value(t_st_next) + f_w_prev * amp.value(t_st_prev);
+                            for (r, &vf) in rhs_extra.iter_mut().zip(vec_f) {
+                                *r += scale * vf;
+                            }
+                        }
+                    }
+                    if let Some(slot) = explicit_rhs.get_mut(s) {
+                        *slot = rhs_extra;
                     }
                 }
 
-                update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
-                let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
-                let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
-                let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
-                phi_cur = phi_new;
-                last_k = k_new;
-                last_f = f_new;
-                last_factor_entries = fe_new;
-                update_nodal_e_mag(&phi_cur, &mut nodal_e_mag)?;
+                let c_stage_start = c_cur.clone();
+                let mut last_a: Vec<Option<Csr<f64>>> = vec![None; n_species];
+                let mut last_fw: Vec<Vec<f64>> = vec![vec![0.0; n_nodes]; n_species];
+                let mut last_fq = f_q_prev.clone();
+                let mut stage_converged = false;
+                let solve_thermal_this_stage = thermal_cfg.is_some_and(|tc| !tc.transient_heat || stage + 1 == n_stages);
 
-                if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance && max_dt <= ep.nonlinear.tolerance {
-                    step_converged = true;
-                    break;
+                for iter in 0..ep.nonlinear.max_iterations {
+                    fieldcraft_model::progress::check().map_err(Error::Model)?;
+                    total_picard += 1;
+                    let phi_old = phi_cur.clone();
+                    let c_old = c_cur.clone();
+                    let t_old = temp_cur.clone();
+                    let mut max_dc = 0.0f64;
+                    let mut max_dt = 0.0f64;
+
+                    if solve_thermal_this_stage && let (Some(ts), Some(tc)) = (&thermal_sys, thermal_cfg) {
+                        let f_q = ThermalSystem::joule_rhs(mesh, &nodal_sigma, &phi_cur)?;
+                        let t_new = ts.solve(&t_inc_start, &f_q_inc_start, &f_q)?;
+                        let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
+                        let t_scale = tc.reference_temperature.max(1.0);
+                        for ((dst, &p), &nw) in temp_cur.iter_mut().zip(&t_old).zip(&t_new) {
+                            let upd = (1.0 - omega) * p + omega * nw;
+                            let rel = (upd - p).abs() / t_scale;
+                            if rel > max_dt {
+                                max_dt = rel;
+                            }
+                            *dst = upd;
+                        }
+                        last_fq = f_q;
+                    }
+
+                    for s in 0..n_species {
+                        if counter_ion_idx == Some(s) {
+                            continue;
+                        }
+                        let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
+                        let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
+                        let c_a = c_stage_start.get(s).map(Vec::as_slice).unwrap_or_default();
+                        if let Some((w_a, w_b)) = hist_blend {
+                            let c_b_vec =
+                                if integrator == TimeIntegrator::TrBdf2 { c_inc_start.get(s) } else { c_prev2_step.as_ref().and_then(|v| v.get(s)) };
+                            let c_b = c_b_vec.map(Vec::as_slice).unwrap_or(c_a);
+                            for ((ch, &va), &vb) in c_hist.iter_mut().zip(c_a).zip(c_b) {
+                                *ch = w_a * va + w_b * vb;
+                            }
+                            m_mat.mul(&c_hist, &mut mc_prev);
+                        } else {
+                            m_mat.mul(c_a, &mut mc_prev);
+                        }
+                        let lhs = m_mat.add_scaled(dt_lhs, &a_mat)?;
+                        let extra = explicit_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
+                        for (m_val, &e_val) in mc_prev.iter_mut().zip(extra) {
+                            *m_val += e_val;
+                        }
+                        let prescribed = cur_prescribed.get(s).map(Vec::as_slice).unwrap_or_default();
+                        let free_sys = FreeSystem::build(&lhs, prescribed);
+                        let c_new = if free_sys.a_ff.n == 0 {
+                            free_sys.expand(&[], prescribed)
+                        } else {
+                            let precond = Preconditioner::ilu0(&free_sys.a_ff)?;
+                            let b_f = free_sys.reduced_rhs(&lhs, &mc_prev, prescribed);
+                            let mut x_f: Vec<f64> =
+                                free_sys.free_to_node.iter().map(|&i| c_cur.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
+                            let stats = solve_gmres(&free_sys.a_ff, &precond, &b_f, &mut x_f, gmres_opts)?;
+                            if let Some(it) = total_gmres.get_mut(s) {
+                                *it += stats.iterations;
+                            }
+                            free_sys.expand(&x_f, prescribed)
+                        };
+
+                        let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
+                        let scale = c_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
+                        if let (Some(dst), Some(prev)) = (c_cur.get_mut(s), c_old.get(s)) {
+                            for ((d, &p), &nw) in dst.iter_mut().zip(prev).zip(&c_new) {
+                                let upd = (1.0 - omega) * p + omega * nw;
+                                let rel = (upd - p).abs() / scale;
+                                if rel > max_dc {
+                                    max_dc = rel;
+                                }
+                                *d = upd;
+                            }
+                        }
+                        if let Some(slot) = last_a.get_mut(s) {
+                            *slot = Some(a_mat);
+                        }
+                        if let Some(slot) = last_fw.get_mut(s) {
+                            *slot = fw;
+                        }
+                    }
+
+                    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
+                    let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
+                    let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
+                    let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
+                    phi_cur = phi_new;
+                    last_k = k_new;
+                    last_f = f_new;
+                    last_factor_entries = fe_new;
+                    update_nodal_e_mag(&phi_cur, &mut nodal_e_mag)?;
+
+                    if max_dc <= ep.nonlinear.tolerance && max_dphi <= ep.nonlinear.tolerance && max_dt <= ep.nonlinear.tolerance {
+                        stage_converged = true;
+                        break;
+                    }
                 }
+
+                if !stage_converged {
+                    nonconverged_steps += 1;
+                }
+                prev_a = last_a;
+                if solve_thermal_this_stage {
+                    f_q_prev = last_fq;
+                }
+
+                // Accumulate eluted mass across outflow boundaries for this stage.
+                let stage_dt = t_st_next - t_st_prev;
+                let out_w = if integrator == TimeIntegrator::Theta { theta } else { 0.5 };
+                let mut cur_flux_out = vec![0.0; n_species];
+                for s in 0..n_species {
+                    let flux_next = match (last_fw.get(s), c_cur.get(s)) {
+                        (Some(fw), Some(cs)) => dot_slice(fw, cs),
+                        _ => 0.0,
+                    };
+                    let flux_prev = prev_flux_out.get(s).copied().unwrap_or(0.0);
+                    if let Some(te) = total_eluted.get_mut(s) {
+                        *te += stage_dt * (out_w * flux_next + (1.0 - out_w) * flux_prev);
+                    }
+                    if let Some(cf) = cur_flux_out.get_mut(s) {
+                        *cf = flux_next;
+                    }
+                }
+                prev_flux_out = cur_flux_out;
             }
 
-            if !step_converged {
-                nonconverged_steps += 1;
-            }
-            prev_a = last_a;
-            f_q_prev = last_fq;
+            c_prev2_step = Some(c_inc_start);
 
             if let Some(tc) = thermal_cfg {
                 for &ti in &temp_cur {
@@ -2767,23 +2953,6 @@ fn solve_electrophoresis_coupled(
                     }
                 }
             }
-
-            // Accumulate eluted mass across outflow boundaries.
-            let mut cur_flux_out = vec![0.0; n_species];
-            for s in 0..n_species {
-                let flux_next = match (last_fw.get(s), c_cur.get(s)) {
-                    (Some(fw), Some(cs)) => dot_slice(fw, cs),
-                    _ => 0.0,
-                };
-                let flux_prev = prev_flux_out.get(s).copied().unwrap_or(0.0);
-                if let Some(te) = total_eluted.get_mut(s) {
-                    *te += dt * (theta * flux_next + (1.0 - theta) * flux_prev);
-                }
-                if let Some(cf) = cur_flux_out.get_mut(s) {
-                    *cf = flux_next;
-                }
-            }
-            prev_flux_out = cur_flux_out;
 
             let rec = frame_indices.get(next_frame) == Some(&step_k);
             detector_tracker.sample_all(t_next, &c_cur, rec);

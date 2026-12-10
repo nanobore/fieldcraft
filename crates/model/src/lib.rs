@@ -86,7 +86,7 @@ pub use electrophoresis::{
     Detector, DetectorKind, ELEMENTARY_CHARGE, Electric, ElectrophoresisNonlinear, FARADAY, GAS_CONSTANT, GelKind, H_PLUS_DIFFUSIVITY,
     H_PLUS_MOBILITY, InitialConcentration, IonPreset, LadderPreset, MAX_DETECTORS, MAX_SPECIES, MobilityLaw, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY,
     REFERENCE_TEMPERATURE, SDS_PROTEIN_FREE_MOBILITY, Species, ThermalCoupling, WATER_KW_SI, agarose_pore_radius_nm, dna_agarose_diffusivity,
-    dna_page_diffusivity, dna_radius_of_gyration_nm, gel_material, sds_protein_diffusivity, solve_local_ph, water_ions,
+    dna_free_diffusivity, dna_page_diffusivity, dna_radius_of_gyration_nm, gel_material, sds_protein_diffusivity, solve_local_ph, water_ions,
 };
 pub use fluid_zones::{Axis, Fan, FanDirection, PorousZone, Resistance};
 pub use fluids::{
@@ -117,7 +117,7 @@ pub use steps::{
     ArcConstraint, ArcLength, Averaging, BulkViscosity, Collision, DEFAULT_HRR_SIGMA, DisplacementLimit, Electrophoresis, ElectrophoresisTransient,
     ExplicitDynamic, FlowMonitor, Hourglass, HourglassKind, HrrSigma, Imperfection, InitialVelocity, MAX_HZ, MAX_LOAD_PATH_POINTS, MAX_LOAD_PATHS,
     MAX_NONLINEAR_INCREMENTS, MAX_NONLINEAR_ITERATIONS, MassScaling, NonlinearStatic, OutputVariable, Procedure, RigidWall, Steady, Step, StepInputs,
-    StressRate, Tolerances, Transient, Turbulence, WallModel, WallTreatment,
+    StressRate, TimeIntegrator, Tolerances, Transient, Turbulence, WallModel, WallTreatment,
 };
 pub use tie::Tie;
 pub use units::DisplaySystem;

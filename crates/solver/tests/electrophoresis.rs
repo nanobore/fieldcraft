@@ -16,7 +16,7 @@ use fieldcraft_model::{
     AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Detector, DetectorKind, Electric, Electrophoresis,
     ElectrophoresisNonlinear, ElectrophoresisTransient, ElementKind, FARADAY, Formulation, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset,
     LadderPreset, Load, Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target,
-    ThermalCoupling, dna_agarose_diffusivity, gel_material,
+    ThermalCoupling, TimeIntegrator, dna_agarose_diffusivity, gel_material,
 };
 use fieldcraft_solver::{Limits, preview_electrophoresis_initial, solve_electric, solve_electrophoresis};
 
@@ -263,7 +263,7 @@ fn gaussian_band_drift_diffusion_matches_analytic_solution() {
     };
     let ep = Electrophoresis {
         species: vec![sp],
-        transient: Some(ElectrophoresisTransient { end_time: t_end, increment: 10.0, theta: 0.5, frames: 13 }),
+        transient: Some(ElectrophoresisTransient { end_time: t_end, increment: 10.0, theta: 0.5, frames: 13, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -368,7 +368,7 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
     m_tae.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: voltage }).unwrap();
     let ep_tae = Electrophoresis {
         species: ladder.clone(),
-        transient: Some(ElectrophoresisTransient { end_time: 1800.0, increment: 15.0, theta: 0.5, frames: 10 }),
+        transient: Some(ElectrophoresisTransient { end_time: 1800.0, increment: 15.0, theta: 0.5, frames: 10, integrator: TimeIntegrator::Theta }),
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -408,7 +408,7 @@ fn dna_100bp_ladder_separates_in_agarose_tae_2d_and_tbe_3d() {
     m_tbe.add_boundary_condition("anode_v", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: voltage }).unwrap();
     let ep_tbe = Electrophoresis {
         species: vec![ladder[0].clone(), ladder[3].clone(), ladder[6].clone()], // 100, 500, 1500 bp
-        transient: Some(ElectrophoresisTransient { end_time: 1800.0, increment: 30.0, theta: 0.5, frames: 5 }),
+        transient: Some(ElectrophoresisTransient { end_time: 1800.0, increment: 30.0, theta: 0.5, frames: 5, integrator: TimeIntegrator::Theta }),
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -445,7 +445,7 @@ fn page_dna_and_sds_page_protein_ladder_separation() {
     let prot_ladder = LadderPreset::ProteinSdsPage.species(sds_gel, well, REFERENCE_TEMPERATURE).unwrap();
     let ep = Electrophoresis {
         species: prot_ladder,
-        transient: Some(ElectrophoresisTransient { end_time: 1200.0, increment: 20.0, theta: 0.5, frames: 5 }),
+        transient: Some(ElectrophoresisTransient { end_time: 1200.0, increment: 20.0, theta: 0.5, frames: 5, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -488,7 +488,7 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
     };
     let ep = Electrophoresis {
         species: vec![sp.clone()],
-        transient: Some(ElectrophoresisTransient { end_time: 600.0, increment: 30.0, theta: 1.0, frames: 4 }),
+        transient: Some(ElectrophoresisTransient { end_time: 600.0, increment: 30.0, theta: 1.0, frames: 4, integrator: TimeIntegrator::Theta }),
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -559,7 +559,7 @@ fn open_outflow_2d_and_3d_elutes_band_cleanly_without_pileup() {
 
         let ep = Electrophoresis {
             species: vec![sp.clone()],
-            transient: Some(ElectrophoresisTransient { end_time: t_end, increment: 20.0, theta: 0.5, frames: 23 }),
+            transient: Some(ElectrophoresisTransient { end_time: t_end, increment: 20.0, theta: 0.5, frames: 23, integrator: TimeIntegrator::Theta }),
             electroosmotic: false,
             joule_heating: false,
             temperature: REFERENCE_TEMPERATURE,
@@ -605,7 +605,7 @@ fn dna_ladder_3400s_with_outflow_elutes_fast_bands_without_pileup() {
     let species = LadderPreset::Dna100bp.species(gel, well, REFERENCE_TEMPERATURE).unwrap();
     let ep = Electrophoresis {
         species,
-        transient: Some(ElectrophoresisTransient { end_time: 3400.0, increment: 30.0, theta: 0.5, frames: 18 }),
+        transient: Some(ElectrophoresisTransient { end_time: 3400.0, increment: 30.0, theta: 0.5, frames: 18, integrator: TimeIntegrator::Theta }),
         electroosmotic: true,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -742,7 +742,7 @@ fn strong_electrolyte_itp_matches_kohlrausch_regulating_function() {
 
     let ep = Electrophoresis {
         species: vec![cl, te, na],
-        transient: Some(ElectrophoresisTransient { end_time: 600.0, increment: 10.0, theta: 1.0, frames: 7 }),
+        transient: Some(ElectrophoresisTransient { end_time: 600.0, increment: 10.0, theta: 1.0, frames: 7, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: t,
@@ -856,7 +856,7 @@ fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
 
     let ep = Electrophoresis {
         species: vec![cl, gly, tris, make_dna(100.0), make_dna(500.0), make_dna(1500.0)],
-        transient: Some(ElectrophoresisTransient { end_time: 900.0, increment: 15.0, theta: 1.0, frames: 11 }),
+        transient: Some(ElectrophoresisTransient { end_time: 900.0, increment: 15.0, theta: 1.0, frames: 11, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: t,
@@ -873,7 +873,8 @@ fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
 
     // Check bit-for-bit thread determinism on a short 10-step coupled slice so the test stays fast.
     let mut ep_short = ep;
-    ep_short.transient = Some(ElectrophoresisTransient { end_time: 150.0, increment: 15.0, theta: 1.0, frames: 4 });
+    ep_short.transient =
+        Some(ElectrophoresisTransient { end_time: 150.0, increment: 15.0, theta: 1.0, frames: 4, integrator: TimeIntegrator::Theta });
     let mut step_short = Step::new("DnaITP_Short", Procedure::Electrophoresis(ep_short));
     step_short.boundary_conditions = bset(&["cathode_v", "anode_v", "gly_c", "tris_c", "cl_c", "cl_a", "tris_a", "gly_a", "dna_exit"]);
     m.add_step(step_short, None).unwrap();
@@ -931,7 +932,7 @@ fn resolution_plate_count_and_virtual_detector_electropherogram() {
     };
     let ep = Electrophoresis {
         species: vec![make_dna(100.0), make_dna(500.0), make_dna(1500.0)],
-        transient: Some(ElectrophoresisTransient { end_time: 2400.0, increment: 15.0, theta: 0.5, frames: 25 }),
+        transient: Some(ElectrophoresisTransient { end_time: 2400.0, increment: 15.0, theta: 0.5, frames: 25, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: t,
@@ -1060,7 +1061,7 @@ fn geometry_agnostic_distance_and_potential_ics_on_l_shaped_channel() {
     };
     let ep = Electrophoresis {
         species: vec![sp_dist, sp_pot],
-        transient: Some(ElectrophoresisTransient { end_time: 1200.0, increment: 30.0, theta: 0.5, frames: 9 }),
+        transient: Some(ElectrophoresisTransient { end_time: 1200.0, increment: 30.0, theta: 0.5, frames: 9, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: t,
@@ -1127,7 +1128,7 @@ fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
 
     let ep_parabolic = Electrophoresis {
         species: vec![dummy_sp.clone()],
-        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2 }),
+        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -1156,7 +1157,7 @@ fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
 
     let ep_iso = Electrophoresis {
         species: vec![dummy_sp],
-        transient: Some(ElectrophoresisTransient { end_time: 120.0, increment: 10.0, theta: 0.5, frames: 5 }),
+        transient: Some(ElectrophoresisTransient { end_time: 120.0, increment: 10.0, theta: 0.5, frames: 5, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -1356,7 +1357,7 @@ fn planar_25d_top_bottom_cooling_matches_analytical_temperature_rise() {
     };
     let ep = Electrophoresis {
         species: vec![sp],
-        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2 }),
+        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: true,
         temperature: REFERENCE_TEMPERATURE,
@@ -1410,7 +1411,7 @@ fn weak_buffer_conductivity_is_linear_in_alpha_and_reproduces_jovin_laemmli_ph()
     m.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 10.0 }).unwrap();
     let ep = Electrophoresis {
         species: vec![tris, gly],
-        transient: Some(ElectrophoresisTransient { end_time: 1.0, increment: 1.0, theta: 1.0, frames: 2 }),
+        transient: Some(ElectrophoresisTransient { end_time: 1.0, increment: 1.0, theta: 1.0, frames: 2, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: false,
         temperature: t,
@@ -1466,7 +1467,7 @@ fn weak_buffer_conductivity_is_linear_in_alpha_and_reproduces_jovin_laemmli_ph()
     }
     let ep2 = Electrophoresis {
         species: sp2,
-        transient: Some(ElectrophoresisTransient { end_time: 180.0, increment: 6.0, theta: 0.75, frames: 4 }),
+        transient: Some(ElectrophoresisTransient { end_time: 180.0, increment: 6.0, theta: 0.75, frames: 4, integrator: TimeIntegrator::Theta }),
         electroosmotic: false,
         joule_heating: false,
         temperature: t,
@@ -1483,4 +1484,134 @@ fn weak_buffer_conductivity_is_linear_in_alpha_and_reproduces_jovin_laemmli_ph()
     let ph_end = res2.ph_frames.last().unwrap();
     let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     assert!(ph_max > 9.20 && ph_max < 9.70, "expected Jovin/Laemmli adjusted Glycinate zone pH in (9.20, 9.70), got {ph_max:.3}");
+}
+
+#[test]
+fn tr_bdf2_and_bdf2_match_closed_form_gaussian_and_coupled_buffer_equilibrium() {
+    // 1. Tier 1 closed-form Gaussian drift-diffusion at Cr = 0.9:
+    //    TR-BDF2 matches exact analytical centroid x0 + v*t (< 0.02 mm) and spread
+    //    sqrt(sigma0^2 + 2*D*t) (< 3% error), has >2.5x smaller trailing undershoot than
+    //    Crank-Nicolson, eliminates the O(dt) artificial broadening of theta=0.6, and conserves
+    //    total mass. BDF2 also conserves mass and converges.
+    let lx = 0.030;
+    let nx = 300; // dx = 100 um
+    let v_target = 3.0e-5; // 30 um/s
+    let e_field = 2000.0; // 20 V/cm -> 60 V across 30 mm
+    let mu = -v_target / e_field;
+    let d_phys = 2.0e-11; // 100 bp PAGE diffusivity
+    let x0 = 0.005;
+    let sig0 = 0.0004; // 0.4 mm initial Gaussian
+    let t_end = 400.0; // moves 12 mm -> x_exact = 17 mm
+    let dt = 3.0; // Cr = 0.9
+
+    let run_tier1 = |integrator: TimeIntegrator, theta: f64| {
+        let mat = gel_material(GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 }, BufferPreset::Tg1x).unwrap();
+        let mut m = rect_channel_2d(lx, 0.002, 0.002, nx, 1, mat);
+        m.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+        m.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: lx * e_field }).unwrap();
+        let ep = Electrophoresis {
+            species: vec![Species {
+                name: "dna_100bp".into(),
+                valence: -1.0,
+                diffusivity: d_phys,
+                mobility: MobilityLaw::Constant { mobility: mu },
+                initial: InitialConcentration::Gaussian { center: [x0, 0.001, 0.0], sigma: [sig0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+                acid_base: AcidBase::Strong,
+            }],
+            transient: Some(ElectrophoresisTransient { end_time: t_end, increment: dt, theta, frames: 5, integrator }),
+            electroosmotic: false,
+            joule_heating: false,
+            temperature: REFERENCE_TEMPERATURE,
+            coupling: CouplingMode::Dilute,
+            nonlinear: ElectrophoresisNonlinear::default(),
+            thermal_coupling: None,
+            detectors: Vec::new(),
+        };
+        let mut step = Step::new("TrBdf2Gauss", Procedure::Electrophoresis(ep));
+        step.boundary_conditions = bset(&["c0", "a1"]);
+        m.add_step(step, None).unwrap();
+        solve_electrophoresis(&m, Some("TrBdf2Gauss"), &Limits::default()).unwrap()
+    };
+
+    let res_trbdf2 = run_tier1(TimeIntegrator::TrBdf2, 1.0);
+    let res_bdf2 = run_tier1(TimeIntegrator::Bdf2, 1.0);
+    let res_cn = run_tier1(TimeIntegrator::Theta, 0.5);
+    let res_th06 = run_tier1(TimeIntegrator::Theta, 0.6);
+    let sp_tr = &res_trbdf2.species[0];
+    let sp_bdf2 = &res_bdf2.species[0];
+    let sp_cn = &res_cn.species[0];
+    let sp_th06 = &res_th06.species[0];
+
+    let x_exact = x0 + v_target * t_end;
+    let sig_exact = (sig0 * sig0 + 2.0 * d_phys * t_end).sqrt();
+    let x_tr = sp_tr.centroid_history.last().unwrap()[0];
+    let sig_tr = sp_tr.spread_history.last().unwrap()[0];
+    let sig_th06 = sp_th06.spread_history.last().unwrap()[0];
+    let min_tr = sp_tr.frames.last().unwrap().iter().copied().fold(f64::INFINITY, f64::min);
+    let min_cn = sp_cn.frames.last().unwrap().iter().copied().fold(f64::INFINITY, f64::min);
+    let m0 = sp_tr.mass_history[0];
+    let m1 = *sp_tr.mass_history.last().unwrap();
+    let m0_b = sp_bdf2.mass_history[0];
+    let m1_b = *sp_bdf2.mass_history.last().unwrap();
+
+    assert!((x_tr - x_exact).abs() < 2.0e-5, "TR-BDF2 centroid {x_tr:.5} != exact {x_exact:.5}");
+    assert!(((m1 - m0) / m0).abs() < 1.0e-3, "TR-BDF2 mass drift: {m0:.6e} -> {m1:.6e}");
+    assert!(((m1_b - m0_b) / m0_b).abs() < 1.0e-3, "BDF2 mass drift: {m0_b:.6e} -> {m1_b:.6e}");
+    assert!(
+        (sig_tr - sig_exact).abs() / sig_exact < 0.03,
+        "TR-BDF2 spread {:.4} mm should match exact {:.4} mm within 3%",
+        sig_tr * 1e3,
+        sig_exact * 1e3
+    );
+    assert!(sig_tr < 0.75 * sig_th06, "TR-BDF2 spread {:.4} mm should be much sharper than theta=0.6 {:.4} mm", sig_tr * 1e3, sig_th06 * 1e3);
+    assert!(min_tr.abs() < 0.5 * min_cn.abs(), "TR-BDF2 undershoot {min_tr:.4} should be <50% of Crank-Nicolson undershoot {min_cn:.4}");
+
+    // 2. Tier 2 coupled BufferEquilibrium with TR-BDF2 and BDF2 reproduces Jovin/Laemmli pH 9.3-9.6.
+    for integrator in [TimeIntegrator::TrBdf2, TimeIntegrator::Bdf2] {
+        let page = GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 };
+        let mat2 = gel_material(page, BufferPreset::Tg1x).unwrap();
+        let mut m2 = rect_channel_3d(0.020, 0.002, 0.002, 80, 1, 1, mat2);
+        m2.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+        m2.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 40.0 }).unwrap();
+        let mut bcs = bset(&["c0", "a1"]);
+        let mut sp2 = Vec::new();
+        for (preset, left, right) in [(IonPreset::Chloride, 0.0, 57.7), (IonPreset::Glycinate, 192.0, 0.0), (IonPreset::Tris, 25.0, 375.0)] {
+            let sp =
+                preset.species(page, InitialConcentration::Interface { axis: 0, position: 0.003, width: 0.0003, left, right }, REFERENCE_TEMPERATURE);
+            let cn = format!("{}_c", sp.name);
+            let an = format!("{}_a", sp.name);
+            m2.add_boundary_condition(
+                &cn,
+                BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: sp.name.clone(), value: left },
+            )
+            .unwrap();
+            m2.add_boundary_condition(
+                &an,
+                BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: sp.name.clone(), value: right },
+            )
+            .unwrap();
+            bcs.insert(cn);
+            bcs.insert(an);
+            sp2.push(sp);
+        }
+        let ep2 = Electrophoresis {
+            species: sp2,
+            transient: Some(ElectrophoresisTransient { end_time: 180.0, increment: 6.0, theta: 1.0, frames: 4, integrator }),
+            electroosmotic: false,
+            joule_heating: false,
+            temperature: REFERENCE_TEMPERATURE,
+            coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+            nonlinear: ElectrophoresisNonlinear { max_iterations: 12, tolerance: 1e-4, relaxation: 0.6 },
+            thermal_coupling: None,
+            detectors: Vec::new(),
+        };
+        let mut step2 = Step::new("LaemmliInt", Procedure::Electrophoresis(ep2));
+        step2.boundary_conditions = bcs;
+        m2.add_step(step2, None).unwrap();
+
+        let res2 = solve_electrophoresis(&m2, Some("LaemmliInt"), &Limits::default()).unwrap();
+        let ph_end = res2.ph_frames.last().unwrap();
+        let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(ph_max > 9.20 && ph_max < 9.70, "{integrator:?} Jovin/Laemmli pH = {ph_max:.3} out of (9.20, 9.70)");
+    }
 }

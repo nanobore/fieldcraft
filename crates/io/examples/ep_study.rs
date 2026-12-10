@@ -20,7 +20,7 @@ use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
 use fieldcraft_model::{
     AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Electrophoresis, ElectrophoresisNonlinear, ElectrophoresisTransient,
     ElementEdge, ElementKind, FARADAY, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE,
-    Section, SectionKind, Set, Species, Step, Target, ThermalCoupling, dna_agarose_diffusivity, dna_page_diffusivity, gel_material,
+    Section, SectionKind, Set, Species, Step, Target, ThermalCoupling, TimeIntegrator, dna_agarose_diffusivity, dna_page_diffusivity, gel_material,
 };
 use fieldcraft_solver::{ElectrophoresisResult, Limits, StepResult, solve_electrophoresis};
 use flate2::Compression;
@@ -222,6 +222,9 @@ struct CaseSpecJson {
     frames: usize,
     #[serde(default = "default_theta")]
     theta: f64,
+    /// `"theta"` (default) or `"bdf2"`.
+    #[serde(default)]
+    integrator: Option<String>,
     #[serde(default = "default_surface_film")]
     surface_film: f64,
     well_x_mm: f64,
@@ -419,9 +422,21 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
     } else {
         None
     };
+    let integrator = match case.integrator.as_deref().unwrap_or("theta").trim().to_ascii_lowercase().as_str() {
+        "theta" | "trapezoidal" | "cn" => TimeIntegrator::Theta,
+        "bdf2" => TimeIntegrator::Bdf2,
+        "tr_bdf2" | "tr-bdf2" | "trbdf2" => TimeIntegrator::TrBdf2,
+        other => return Err(format!("unknown time integrator `{other}` (expected theta, bdf2, or tr_bdf2)").into()),
+    };
     let ep = Electrophoresis {
         species,
-        transient: Some(ElectrophoresisTransient { end_time: case.end_time_s, increment: case.dt_s, theta: case.theta, frames: case.frames as u32 }),
+        transient: Some(ElectrophoresisTransient {
+            end_time: case.end_time_s,
+            increment: case.dt_s,
+            theta: case.theta,
+            frames: case.frames as u32,
+            integrator,
+        }),
         electroosmotic: false,
         joule_heating: true,
         temperature: t,
