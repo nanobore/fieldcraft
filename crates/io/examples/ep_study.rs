@@ -61,6 +61,19 @@ struct IonSpec {
     cathode_mm: f64,
     gel_mm: f64,
     step_x_m: f64,
+    /// Optional localized concentration (mM) inside the `well_fwhm_m` sample plug (`Box` IC)
+    /// embedded in a uniform continuous `gel_mm` background.
+    plug_mm: Option<f64>,
+}
+
+impl IonSpec {
+    fn step(preset: IonPreset, cathode_mm: f64, gel_mm: f64, step_x_m: f64) -> Self {
+        IonSpec { preset, cathode_mm, gel_mm, step_x_m, plug_mm: None }
+    }
+
+    fn plug(preset: IonPreset, bg_mm: f64, plug_mm: f64) -> Self {
+        IonSpec { preset, cathode_mm: bg_mm, gel_mm: bg_mm, step_x_m: 0.0, plug_mm: Some(plug_mm) }
+    }
 }
 
 #[derive(Clone)]
@@ -144,7 +157,20 @@ fn build_and_solve(spec: &RunSpec) -> Result<(Model, ElectrophoresisResult), Box
     let interface_w = 0.00015;
     let mut species = Vec::with_capacity(spec.ions.len() + LADDER_100BP.len());
     for ion in &spec.ions {
-        let initial = if spec.discontinuous && (ion.cathode_mm - ion.gel_mm).abs() > 1e-9 {
+        let initial = if let Some(plug_val) = ion.plug_mm {
+            if (plug_val - ion.gel_mm).abs() > 1e-9 {
+                let x0 = (spec.well_x_m - 0.5 * spec.well_fwhm_m).max(0.0);
+                let x1 = (spec.well_x_m + 0.5 * spec.well_fwhm_m).min(CHANNEL_LEN_M);
+                InitialConcentration::Box {
+                    min: [x0, -0.001, -0.001],
+                    max: [x1, CHANNEL_WID_M + 0.001, 0.001],
+                    value: plug_val,
+                    background: ion.gel_mm,
+                }
+            } else {
+                InitialConcentration::Uniform { value: ion.gel_mm }
+            }
+        } else if spec.discontinuous && (ion.cathode_mm - ion.gel_mm).abs() > 1e-9 {
             InitialConcentration::Interface { axis: 0, position: ion.step_x_m, width: interface_w, left: ion.cathode_mm, right: ion.gel_mm }
         } else {
             InitialConcentration::Uniform { value: ion.gel_mm }
@@ -165,19 +191,27 @@ fn build_and_solve(spec: &RunSpec) -> Result<(Model, ElectrophoresisResult), Box
         species.push(sp);
     }
 
+    let is_box_plug = spec.ions.iter().any(|ion| ion.plug_mm.is_some());
+    let x0 = (spec.well_x_m - 0.5 * spec.well_fwhm_m).max(0.0);
+    let x1 = (spec.well_x_m + 0.5 * spec.well_fwhm_m).min(CHANNEL_LEN_M);
     let sigma = spec.well_fwhm_m * FWHM_TO_SIGMA;
     for &(bp, rel_amp) in &LADDER_100BP {
+        let dna_initial = if is_box_plug {
+            InitialConcentration::Box { min: [x0, -0.001, -0.001], max: [x1, CHANNEL_WID_M + 0.001, 0.001], value: 0.0005 * rel_amp, background: 0.0 }
+        } else {
+            InitialConcentration::Gaussian {
+                center: [spec.well_x_m, 0.0010, 0.0],
+                sigma: [sigma, 0.0, 0.0],
+                amplitude: 0.0005 * rel_amp,
+                background: 0.0,
+            }
+        };
         species.push(Species {
             name: format!("dna_{}bp", bp as u32),
             valence: -1.0,
             diffusivity: dna_page_diffusivity(bp, PAGE_PERCENT, t),
             mobility: MobilityLaw::DnaPage { base_pairs: bp, total_percent: PAGE_PERCENT, mu0: DNA_FREE_MOBILITY },
-            initial: InitialConcentration::Gaussian {
-                center: [spec.well_x_m, 0.0010, 0.0],
-                sigma: [sigma, 0.0, 0.0],
-                amplitude: 0.0005 * rel_amp,
-                background: 0.0,
-            },
+            initial: dna_initial,
             acid_base: AcidBase::Strong,
         });
     }
@@ -275,10 +309,16 @@ impl AxialGrid {
                 if let InitialConcentration::Interface { position, .. } = sp.initial {
                     gel_start_mm = Some(to_mm(position));
                 }
-                if sp.name.starts_with("dna_")
-                    && let InitialConcentration::Gaussian { center, .. } = sp.initial
-                {
-                    well_x_mm = Some(to_mm(center[0]));
+                if sp.name.starts_with("dna_") {
+                    match sp.initial {
+                        InitialConcentration::Gaussian { center, .. } => {
+                            well_x_mm = Some(to_mm(center[0]));
+                        }
+                        InitialConcentration::Box { min, max, .. } => {
+                            well_x_mm = Some(to_mm(0.5 * (min[0] + max[0])));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -346,29 +386,18 @@ fn interp_crossing_asc(x: &[f64], y: &[f64], level: f64) -> Option<f64> {
 }
 
 fn measure_isotach(grid: &AxialGrid, res: &ElectrophoresisResult, fi: usize, total_dna: &[f64]) -> Option<IsotachMetrics> {
-    let cl_sp = res.species.iter().find(|s| s.name == "Cl")?;
-    let cl0 = grid.sample_nodal(cl_sp.frames.first()?);
-    let cl_plateau = cl0.last().copied().unwrap_or(0.0);
-    if cl_plateau < 1.0 {
-        return None;
-    }
-    let cl = grid.sample_nodal(cl_sp.frames.get(fi)?);
-    let x10 = interp_crossing_asc(&grid.x_mm, &cl, 0.10 * cl_plateau)?;
-    let x50 = interp_crossing_asc(&grid.x_mm, &cl, 0.50 * cl_plateau)?;
-    let x90 = interp_crossing_asc(&grid.x_mm, &cl, 0.90 * cl_plateau)?;
-    let front_width_mm = (x90 - x10).max(0.0);
-    let trailing_zone_mm = (x50 - grid.gel_start_mm.unwrap_or(0.0)).max(0.0);
-
-    // Measure FWHM of the DNA peak right at the isotach front (within ±1.5 mm of x50).
-    let mut peak_val = 0.0_f64;
-    let mut peak_idx = 0usize;
-    for (i, (&xm, &dv)) in grid.x_mm.iter().zip(total_dna).enumerate() {
-        if (xm - x50).abs() <= 1.5 && dv > peak_val {
-            peak_val = dv;
-            peak_idx = i;
+    let measure_dna_fwhm = |x_center: f64| -> Option<f64> {
+        let mut peak_val = 0.0_f64;
+        let mut peak_idx = 0usize;
+        for (i, (&xm, &dv)) in grid.x_mm.iter().zip(total_dna).enumerate() {
+            if (xm - x_center).abs() <= 2.0 && dv > peak_val {
+                peak_val = dv;
+                peak_idx = i;
+            }
         }
-    }
-    let stacked_dna_fwhm_mm = if peak_val > 0.0004 {
+        if peak_val <= 0.0004 {
+            return None;
+        }
         let half = 0.5 * peak_val;
         let mut xl = grid.x_mm[peak_idx];
         for i in (0..peak_idx).rev() {
@@ -387,12 +416,87 @@ fn measure_isotach(grid: &AxialGrid, res: &ElectrophoresisResult, fi: usize, tot
             }
         }
         let w = (xr - xl).max(0.0);
-        if w > 0.0 && w < 3.0 { Some(w) } else { None }
-    } else {
-        None
+        if w > 0.0 && w < 4.0 { Some(w) } else { None }
     };
 
-    Some(IsotachMetrics { x10_mm: x10, x50_mm: x50, x90_mm: x90, front_width_mm, trailing_zone_mm, stacked_dna_fwhm_mm })
+    // Case 1: Classical discontinuous gel with semi-infinite Cl- resolving gel plateau.
+    if let Some(cl_sp) = res.species.iter().find(|s| s.name == "Cl")
+        && let Some(cl0_raw) = cl_sp.frames.first()
+    {
+        let cl0 = grid.sample_nodal(cl0_raw);
+        let cl_plateau = cl0.last().copied().unwrap_or(0.0);
+        if cl_plateau >= 1.0 {
+            let cl = grid.sample_nodal(cl_sp.frames.get(fi)?);
+            let x10 = interp_crossing_asc(&grid.x_mm, &cl, 0.10 * cl_plateau)?;
+            let x50 = interp_crossing_asc(&grid.x_mm, &cl, 0.50 * cl_plateau)?;
+            let x90 = interp_crossing_asc(&grid.x_mm, &cl, 0.90 * cl_plateau)?;
+            return Some(IsotachMetrics {
+                x10_mm: x10,
+                x50_mm: x50,
+                x90_mm: x90,
+                front_width_mm: (x90 - x10).max(0.0),
+                trailing_zone_mm: (x50 - grid.gel_start_mm.unwrap_or(0.0)).max(0.0),
+                stacked_dna_fwhm_mm: measure_dna_fwhm(x50),
+            });
+        }
+    }
+
+    // Case 2: Transient ITP (tITP) from a finite loading-buffer plug of fast leading anions
+    // (Cl-, EDTA, Acetate) inside a slower continuous buffer (e.g. 1x TG): track the FWHM of the
+    // moving fast-anion zone while its peak exceeds 0.5 mM.
+    let mut lead = vec![0.0; grid.x_mm.len()];
+    let mut has_plug_lead = false;
+    for sp in &res.species {
+        if matches!(sp.name.as_str(), "Cl" | "EDTA" | "Acetate")
+            && let Some(f0) = sp.frames.first()
+            && grid.sample_nodal(f0).last().copied().unwrap_or(0.0) < 0.1
+            && let Some(fr) = sp.frames.get(fi)
+        {
+            has_plug_lead = true;
+            for (dst, v) in lead.iter_mut().zip(grid.sample_nodal(fr)) {
+                *dst += v.max(0.0);
+            }
+        }
+    }
+    if !has_plug_lead {
+        return None;
+    }
+    let (mut pk_i, mut pk_v) = (0usize, 0.0_f64);
+    for (i, &v) in lead.iter().enumerate() {
+        if v > pk_v {
+            pk_v = v;
+            pk_i = i;
+        }
+    }
+    if pk_v < 0.5 {
+        return None;
+    }
+    let half = 0.5 * pk_v;
+    let mut xl = grid.x_mm[pk_i];
+    for i in (0..pk_i).rev() {
+        if lead[i] <= half {
+            let f = (half - lead[i]) / (lead[i + 1] - lead[i]).max(1e-12);
+            xl = grid.x_mm[i] + f * (grid.x_mm[i + 1] - grid.x_mm[i]);
+            break;
+        }
+    }
+    let mut xr = grid.x_mm[pk_i];
+    for i in pk_i..grid.x_mm.len().saturating_sub(1) {
+        if lead[i + 1] <= half {
+            let f = (half - lead[i + 1]) / (lead[i] - lead[i + 1]).max(1e-12);
+            xr = grid.x_mm[i + 1] - f * (grid.x_mm[i + 1] - grid.x_mm[i]);
+            break;
+        }
+    }
+    let xc = grid.x_mm[pk_i];
+    Some(IsotachMetrics {
+        x10_mm: xl,
+        x50_mm: xc,
+        x90_mm: xr,
+        front_width_mm: (xr - xl).max(0.0),
+        trailing_zone_mm: (xl - grid.well_x_mm.unwrap_or(0.0)).max(0.0),
+        stacked_dna_fwhm_mm: measure_dna_fwhm(xl),
+    })
 }
 
 fn is_dna(name: &str) -> bool {
@@ -409,10 +513,12 @@ fn ion_color(name: &str) -> [u8; 3] {
         "Glycinate" => [246, 114, 96], // bright coral (running buffer anion)
         "MOPS" => [246, 114, 96],      // bright coral (running buffer anion)
         "Borate" => [246, 114, 96],    // bright coral
-        "Acetate" => [246, 114, 96],   // bright coral
+        "Acetate" => [146, 232, 92],   // lime green (Acetate leading anion in TG)
         "Tris" => [168, 136, 245],     // soft violet (counter-ion)
         "BisTris" => [118, 174, 248],  // sky blue (gel counter-ion)
-        "EDTA" => [82, 206, 206],      // muted cyan
+        "EDTA" => [82, 206, 206],      // cyan (EDTA leading/spacer anion)
+        "Na" => [225, 165, 230],       // soft pink (Na+ counter-ion)
+        "SDS" => [245, 188, 112],      // warm peach (SDS surfactant anion)
         _ => [200, 200, 200],
     }
 }
@@ -1329,30 +1435,21 @@ fn buffer_specs() -> Vec<RunSpec> {
             "0.5X TBE",
             "CONTINUOUS (PH 8.6)",
             false,
-            vec![
-                IonSpec { preset: IonPreset::Tris, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: gs },
-                IonSpec { preset: IonPreset::Borate, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: gs },
-            ],
+            vec![IonSpec::step(IonPreset::Tris, 44.5, 44.5, gs), IonSpec::step(IonPreset::Borate, 44.5, 44.5, gs)],
         ),
         base(
             "1x_tae",
             "1X TAE",
             "CONTINUOUS (PH 8.1)",
             false,
-            vec![
-                IonSpec { preset: IonPreset::Tris, cathode_mm: 40.0, gel_mm: 40.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::Acetate, cathode_mm: 20.0, gel_mm: 20.0, step_x_m: gs },
-            ],
+            vec![IonSpec::step(IonPreset::Tris, 40.0, 40.0, gs), IonSpec::step(IonPreset::Acetate, 20.0, 20.0, gs)],
         ),
         base(
             "1x_tg",
             "1X TG",
             "CONTINUOUS (PH 8.4)",
             false,
-            vec![
-                IonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 25.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 192.0, step_x_m: gs },
-            ],
+            vec![IonSpec::step(IonPreset::Tris, 25.0, 25.0, gs), IonSpec::step(IonPreset::Glycinate, 192.0, 192.0, gs)],
         ),
         base(
             "mops_bis_tris",
@@ -1360,11 +1457,11 @@ fn buffer_specs() -> Vec<RunSpec> {
             "1X MOPS -> 357MM BT PH 6.45",
             true,
             vec![
-                IonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 180.5, step_x_m: gs },
-                IonSpec { preset: IonPreset::Mops, cathode_mm: 50.0, gel_mm: 0.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::Tris, cathode_mm: 50.0, gel_mm: 0.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::Edta, cathode_mm: 1.0, gel_mm: 0.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::BisTris, cathode_mm: 0.0, gel_mm: 357.0, step_x_m: gs },
+                IonSpec::step(IonPreset::Chloride, 0.0, 180.5, gs),
+                IonSpec::step(IonPreset::Mops, 50.0, 0.0, gs),
+                IonSpec::step(IonPreset::Tris, 50.0, 0.0, gs),
+                IonSpec::step(IonPreset::Edta, 1.0, 0.0, gs),
+                IonSpec::step(IonPreset::BisTris, 0.0, 357.0, gs),
             ],
         ),
         base(
@@ -1373,9 +1470,98 @@ fn buffer_specs() -> Vec<RunSpec> {
             "1X TG -> 375MM TRIS PH 8.8",
             true,
             vec![
-                IonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 57.7, step_x_m: gs },
-                IonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 0.0, step_x_m: gs },
-                IonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 375.0, step_x_m: gs },
+                IonSpec::step(IonPreset::Chloride, 0.0, 57.7, gs),
+                IonSpec::step(IonPreset::Glycinate, 192.0, 0.0, gs),
+                IonSpec::step(IonPreset::Tris, 25.0, 375.0, gs),
+            ],
+        ),
+    ]
+}
+
+fn loading_buffer_specs() -> Vec<RunSpec> {
+    // All 5 lanes run in an identical continuous 1x Tris-Glycine gel (25 mM Tris / 192 mM Glycine,
+    // pH 8.41, 2 x 30 x 2 mm, 6% PAGE, 60 V = 20 V/cm, 60 min / 3600 s, 1 min/frame), differing
+    // ONLY in the ionic composition of the 1.0 mm sample loading plug (x = 2.0..3.0 mm).
+    let mk = |stem, title, sub, has_titp, ions| RunSpec {
+        file_stem: stem,
+        title,
+        subtitle: sub,
+        discontinuous: has_titp,
+        voltage_v: 60.0,
+        end_time_s: 3600.0,
+        dt_s: 6.0,
+        frames: 61, // 0, 1, 2, ..., 60 min
+        well_x_m: 0.0025,
+        well_fwhm_m: 0.0010, // 1.0 mm loading plug
+        ions,
+    };
+    vec![
+        // 1. Matched 1x TG baseline (no plug/buffer mismatch -> pure continuous zone electrophoresis).
+        mk(
+            "01_matched_tg",
+            "1X TG (CONTROL)",
+            "MATCHED TO GEL (NO TITP)",
+            false,
+            vec![IonSpec::plug(IonPreset::Tris, 25.0, 25.0), IonSpec::plug(IonPreset::Glycinate, 192.0, 192.0)],
+        ),
+        // 2. Classic 1x TE-glycerol loading buffer (Sambrook Type III: 10 mM Tris-HCl pH 8.0, 1 mM Na2EDTA).
+        mk(
+            "02_te_glycerol",
+            "1X TE + GLYC",
+            "10MM TRIS-HCL / 1MM EDTA",
+            true,
+            vec![
+                IonSpec::plug(IonPreset::Tris, 25.0, 10.0),
+                IonSpec::plug(IonPreset::Glycinate, 192.0, 0.0),
+                IonSpec::plug(IonPreset::Chloride, 0.0, 5.3),
+                IonSpec::plug(IonPreset::Edta, 0.0, 1.0),
+                IonSpec::plug(IonPreset::Sodium, 0.0, 2.0),
+            ],
+        ),
+        // 3. Standard 1x high-EDTA/SDS loading dye (typical 6x Purple/Ficoll dye diluted to 1x:
+        //    10 mM Tris-HCl pH 8.0, 10 mM Na2EDTA, 0.013% / ~0.5 mM SDS).
+        mk(
+            "03_purple_edta_sds",
+            "1X PURPLE (EDTA)",
+            "10MM TRIS-HCL / 10MM EDTA",
+            true,
+            vec![
+                IonSpec::plug(IonPreset::Tris, 25.0, 10.0),
+                IonSpec::plug(IonPreset::Glycinate, 192.0, 0.0),
+                IonSpec::plug(IonPreset::Chloride, 0.0, 5.3),
+                IonSpec::plug(IonPreset::Edta, 0.0, 10.0),
+                IonSpec::plug(IonPreset::Sodium, 0.0, 20.5),
+                IonSpec::plug(IonPreset::Sds, 0.0, 0.5),
+            ],
+        ),
+        // 4. 1x TAE loading buffer (40 mM Tris / 20 mM Acetate / 1 mM Na2EDTA — common PCR/TAE sample load).
+        mk(
+            "04_tae_loading",
+            "1X TAE LOADING",
+            "40MM TRIS / 20MM ACETATE",
+            true,
+            vec![
+                IonSpec::plug(IonPreset::Tris, 25.0, 40.0),
+                IonSpec::plug(IonPreset::Glycinate, 192.0, 0.0),
+                IonSpec::plug(IonPreset::Acetate, 0.0, 20.0),
+                IonSpec::plug(IonPreset::Edta, 0.0, 1.0),
+                IonSpec::plug(IonPreset::Sodium, 0.0, 2.0),
+            ],
+        ),
+        // 5. Ready-to-run 100 bp ladder (3.3 mM Tris-HCl, 11 mM Na2EDTA, 0.017% SDS) diluted 1:1 (2x)
+        //    into 50% glycerol in water -> 1.65 mM Tris, 0.9 mM Cl-, 5.5 mM EDTA, 11.3 mM Na+, 0.3 mM SDS.
+        mk(
+            "05_50pct_glycerol_2x",
+            "50% GLYC (2X)",
+            "1:1 LADDER IN 50% GLYC/H2O",
+            true,
+            vec![
+                IonSpec::plug(IonPreset::Tris, 25.0, 1.65),
+                IonSpec::plug(IonPreset::Glycinate, 192.0, 0.0),
+                IonSpec::plug(IonPreset::Chloride, 0.0, 0.9),
+                IonSpec::plug(IonPreset::Edta, 0.0, 5.5),
+                IonSpec::plug(IonPreset::Sodium, 0.0, 11.3),
+                IonSpec::plug(IonPreset::Sds, 0.0, 0.3),
             ],
         ),
     ]
@@ -1385,9 +1571,9 @@ fn tg_depth_specs() -> Vec<RunSpec> {
     let gs = 0.0040;
     let lead = 0.0038;
     let ions = vec![
-        IonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 57.7, step_x_m: gs },
-        IonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 0.0, step_x_m: gs },
-        IonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 375.0, step_x_m: gs },
+        IonSpec::step(IonPreset::Chloride, 0.0, 57.7, gs),
+        IonSpec::step(IonPreset::Glycinate, 192.0, 0.0, gs),
+        IonSpec::step(IonPreset::Tris, 25.0, 375.0, gs),
     ];
     [
         ("depth_0.2mm", "0.2 MM PLUG", "FWHM 0.2MM", 0.0002),
@@ -1415,9 +1601,9 @@ fn tg_depth_specs() -> Vec<RunSpec> {
 fn tg_voltage_specs() -> Vec<RunSpec> {
     let gs = 0.0020;
     let ions = vec![
-        IonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 57.7, step_x_m: gs },
-        IonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 0.0, step_x_m: gs },
-        IonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 375.0, step_x_m: gs },
+        IonSpec::step(IonPreset::Chloride, 0.0, 57.7, gs),
+        IonSpec::step(IonPreset::Glycinate, 192.0, 0.0, gs),
+        IonSpec::step(IonPreset::Tris, 25.0, 375.0, gs),
     ];
     [("1v_cm", "1 V/CM (3V)", 1.0), ("5v_cm", "5 V/CM (15V)", 5.0), ("10v_cm", "10 V/CM (30V)", 10.0), ("20v_cm", "20 V/CM (60V)", 20.0)]
         .into_iter()
@@ -1447,6 +1633,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "buffers" => {
             let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/study-buffers"));
             run_study(&buffer_specs(), "2D BUFFER SYSTEM COMPARISON - 100BP LADDER (2X30X2MM, 6% PAGE, 60V, 0.2MM PLUG)", false, &out, true)?;
+        }
+        "loading-buffers" => {
+            let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/study-loading-buffers"));
+            run_study(
+                &loading_buffer_specs(),
+                "DNA LOADING BUFFER COMPARISON IN 1X TG CONTINUOUS (1.0MM PLUG, 2X30X2MM, 6% PAGE, 60V)",
+                false,
+                &out,
+                true,
+            )?;
         }
         "tg-depths" => {
             let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/study-tg-depths"));
@@ -1484,6 +1680,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {
             eprintln!("Usage:");
             eprintln!("  ep_study buffers [out_dir]");
+            eprintln!("  ep_study loading-buffers [out_dir]");
             eprintln!("  ep_study tg-depths [out_dir]");
             eprintln!("  ep_study tg-voltages [out_dir]");
             eprintln!("  ep_study plot-components <file.fieldcraft> [out_dir]");
