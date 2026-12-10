@@ -532,6 +532,8 @@ impl Quantities for Step {
                     f(Q::Temperature, &mut tc.initial_temperature);
                     f(Q::ThermalExpansion, &mut tc.conductivity_temp_coeff);
                     f(Q::ThermalExpansion, &mut tc.mobility_temp_coeff);
+                    f(Q::HeatTransferCoefficient, &mut tc.surface_film);
+                    f(Q::Temperature, &mut tc.surface_sink);
                 }
                 for det in &mut ep.detectors {
                     match &mut det.kind {

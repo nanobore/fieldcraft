@@ -1118,6 +1118,15 @@ pub struct ThermalCoupling {
     /// Solve transient heat transfer (`true`, default) or quasi-steady heat transfer at each step (`false`).
     #[serde(default = "yes_bool")]
     pub transient_heat: bool,
+    /// Combined top + bottom plate convective heat transfer coefficient `h_tb = h_top + h_bottom`
+    /// (W/(m²·K)) for 2.5D planar finite-depth sections (`0.0` disables out-of-plane surface
+    /// cooling; ignored on 3D or axisymmetric meshes).
+    #[serde(default)]
+    pub surface_film: f64,
+    /// Sink / plate ambient temperature `T_∞` (K) for 2.5D top/bottom surface cooling (default
+    /// 298.15 K / 25 °C).
+    #[serde(default = "default_ref_temp")]
+    pub surface_sink: f64,
 }
 
 fn default_ref_temp() -> f64 {
@@ -1136,6 +1145,8 @@ impl Default for ThermalCoupling {
             mobility_temp_coeff: DEFAULT_WALDEN_TEMP_COEFF,
             initial_temperature: REFERENCE_TEMPERATURE,
             transient_heat: true,
+            surface_film: 0.0,
+            surface_sink: REFERENCE_TEMPERATURE,
         }
     }
 }
@@ -1149,6 +1160,8 @@ impl ThermalCoupling {
         if self.conductivity_temp_coeff > 1.0 || self.mobility_temp_coeff > 1.0 {
             return Err(Error::Invalid("thermal coupling temperature coefficients must be <= 1.0 K^-1".into()));
         }
+        nonnegative("thermal coupling surface_film", self.surface_film)?;
+        positive("thermal coupling surface_sink", self.surface_sink)?;
         Ok(())
     }
 

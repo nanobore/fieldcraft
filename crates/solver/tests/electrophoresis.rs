@@ -982,7 +982,7 @@ fn geometry_agnostic_distance_and_potential_ics_on_l_shaped_channel() {
     let h = 0.002;
     let mut grid = std::collections::BTreeMap::<(usize, usize), u32>::new();
     let mut next_node = 1u32;
-    let is_in_l = |ix: usize, iy: usize| (ix < 14 && iy < 2) || (ix >= 12 && ix < 14 && iy < 14);
+    let is_in_l = |ix: usize, iy: usize| (ix < 14 && iy < 2) || ((12..14).contains(&ix) && iy < 14);
     for iy in 0..14 {
         for ix in 0..14 {
             if !is_in_l(ix, iy) {
@@ -1139,6 +1139,7 @@ fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
             mobility_temp_coeff: 0.0,
             initial_temperature: REFERENCE_TEMPERATURE,
             transient_heat: false,
+            ..ThermalCoupling::default()
         }),
         detectors: Vec::new(),
     };
@@ -1214,4 +1215,170 @@ fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
         sig_th * 1e3,
         sig_iso * 1e3
     );
+}
+
+#[test]
+fn axisymmetric_coaxial_conduction_matches_analytical_logarithmic_potential() {
+    // Coaxial cylinder r in [1, 4] mm, height L = 10 mm, σ = 0.5 S/m, V(r1) = 0, V(r2) = 10 V.
+    // Exact: φ(r) = V0 ln(r / r1) / ln(r2 / r1), I = 2π L σ V0 / ln(r2 / r1), P = V0 * I.
+    let (r1, r2, height, sigma, v0) = (0.001, 0.004, 0.010, 0.5, 10.0);
+    let (nr, nz) = (24usize, 4usize);
+    let mut m = Model::default();
+    let nid = |i: usize, j: usize| (j * (nr + 1) + i + 1) as u32;
+    let mut inner = Vec::new();
+    let mut outer = Vec::new();
+    for j in 0..=nz {
+        let z = height * j as f64 / nz as f64;
+        for i in 0..=nr {
+            let r = r1 + (r2 - r1) * i as f64 / nr as f64;
+            let l = nid(i, j);
+            m.set_node(l, [r, z, 0.0]).unwrap();
+            if i == 0 {
+                inner.push(l);
+            }
+            if i == nr {
+                outer.push(l);
+            }
+        }
+    }
+    let mut elems = Vec::new();
+    let mut eid = 0u32;
+    for j in 0..nz {
+        for i in 0..nr {
+            eid += 1;
+            m.set_element(eid, ElementKind::Quad4, vec![nid(i, j), nid(i + 1, j), nid(i + 1, j + 1), nid(i, j + 1)]).unwrap();
+            elems.push(eid);
+        }
+    }
+    m.add_set("all", Set { elements: elems, ..Set::default() }).unwrap();
+    m.add_set("inner", Set { nodes: inner, ..Set::default() }).unwrap();
+    m.add_set("outer", Set { nodes: outer, ..Set::default() }).unwrap();
+    let mut mat = gel_material(GelKind::FreeSolution, BufferPreset::Tae1x).unwrap();
+    mat.electric = Some(Electric::isotropic(sigma));
+    m.add_material("Cyl", mat).unwrap();
+    m.add_section(
+        "AxiSec",
+        Section {
+            set: "all".into(),
+            material: "Cyl".into(),
+            kind: SectionKind::Axisymmetric { twist: false },
+            formulation: Default::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    m.add_boundary_condition("in_0V", BoundaryCondition::ElectricPotential { target: Target::Set("inner".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("out_10V", BoundaryCondition::ElectricPotential { target: Target::Set("outer".into()), value: v0 }).unwrap();
+    let mut step = Step::new("AxiConduction", Procedure::ElectricConduction {});
+    step.boundary_conditions = bset(&["in_0V", "out_10V"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electric(&m, Some("AxiConduction"), &Limits::default()).unwrap();
+    let i_exact = 2.0 * std::f64::consts::PI * height * sigma * v0 / (r2 / r1).ln();
+    let p_exact = v0 * i_exact;
+    assert!((res.total_power - p_exact).abs() / p_exact < 2e-3, "P={} vs exact={}", res.total_power, p_exact);
+    let i_out = res.electrodes.iter().find(|e| e.name == "out_10V").unwrap().current;
+    assert!((i_out - i_exact).abs() / i_exact < 2e-3, "I_out={} vs exact={}", i_out, i_exact);
+    let max_phi_err = res
+        .nodes
+        .iter()
+        .zip(&res.potential)
+        .map(|(&lbl, &phi)| {
+            let r = m.node(lbl).unwrap().xyz[0];
+            let exact = v0 * (r / r1).ln() / (r2 / r1).ln();
+            (phi - exact).abs()
+        })
+        .fold(0.0, f64::max);
+    assert!(max_phi_err < 1e-2, "max |φ - φ_exact| = {max_phi_err} V");
+}
+
+#[test]
+fn planar_25d_top_bottom_cooling_matches_analytical_temperature_rise() {
+    // 2D planar channel L = 20 mm, W = 4 mm, finite depth d = 2 mm, uniform E = V/L = 2000 V/m,
+    // σ = 0.2 S/m, insulated side edges, 2.5D top/bottom cooling h_tb = 40 W/(m²·K) ->
+    // exact steady rise ΔT = Q * d / h_tb = (σ E²) * d / h_tb = 40.0 K everywhere.
+    let (lx, ly, depth, sigma, v_anode, h_tb) = (0.020, 0.004, 0.002, 0.2, 40.0, 40.0);
+    let (nx, ny) = (10usize, 4usize);
+    let mut m = Model::default();
+    let nid = |i: usize, j: usize| (j * (nx + 1) + i + 1) as u32;
+    let mut cathode = Vec::new();
+    let mut anode = Vec::new();
+    for j in 0..=ny {
+        let y = ly * j as f64 / ny as f64;
+        for i in 0..=nx {
+            let x = lx * i as f64 / nx as f64;
+            let l = nid(i, j);
+            m.set_node(l, [x, y, 0.0]).unwrap();
+            if i == 0 {
+                cathode.push(l);
+            }
+            if i == nx {
+                anode.push(l);
+            }
+        }
+    }
+    let mut elems = Vec::new();
+    let mut eid = 0u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            eid += 1;
+            m.set_element(eid, ElementKind::Quad4, vec![nid(i, j), nid(i + 1, j), nid(i + 1, j + 1), nid(i, j + 1)]).unwrap();
+            elems.push(eid);
+        }
+    }
+    m.add_set("gel", Set { elements: elems, ..Set::default() }).unwrap();
+    m.add_set("cathode", Set { nodes: cathode, ..Set::default() }).unwrap();
+    m.add_set("anode", Set { nodes: anode, ..Set::default() }).unwrap();
+    let mut mat = gel_material(GelKind::Agarose { concentration_percent: 1.0 }, BufferPreset::Tae1x).unwrap();
+    mat.electric = Some(Electric::isotropic(sigma));
+    m.add_material("Gel2D", mat).unwrap();
+    m.add_section(
+        "GelSec",
+        Section {
+            set: "gel".into(),
+            material: "Gel2D".into(),
+            kind: SectionKind::PlaneStress { thickness: depth },
+            formulation: Default::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    m.add_boundary_condition("cathode_0V", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("anode_40V", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: v_anode }).unwrap();
+
+    let sp = Species {
+        name: "dna_500bp".into(),
+        valence: -1.0,
+        diffusivity: dna_agarose_diffusivity(500.0, 1.0, REFERENCE_TEMPERATURE),
+        mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
+        initial: InitialConcentration::Gaussian { center: [0.005, 0.002, 0.0], sigma: [0.001, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+        acid_base: AcidBase::Strong,
+    };
+    let ep = Electrophoresis {
+        species: vec![sp],
+        transient: Some(ElectrophoresisTransient { end_time: 10.0, increment: 10.0, theta: 1.0, frames: 2 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 15, tolerance: 1e-8, relaxation: 1.0 },
+        thermal_coupling: Some(ThermalCoupling {
+            reference_temperature: REFERENCE_TEMPERATURE,
+            conductivity_temp_coeff: 0.0,
+            mobility_temp_coeff: 0.0,
+            initial_temperature: REFERENCE_TEMPERATURE,
+            transient_heat: false,
+            surface_film: h_tb,
+            surface_sink: REFERENCE_TEMPERATURE,
+        }),
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("Slab25D", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["cathode_0V", "anode_40V"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("Slab25D"), &Limits::default()).unwrap();
+    let e_field = v_anode / lx;
+    let dt_exact = (sigma * e_field * e_field) * depth / h_tb;
+    assert!((res.max_temperature_rise - dt_exact).abs() < 1e-6, "ΔT = {} vs exact = {}", res.max_temperature_rise, dt_exact);
 }

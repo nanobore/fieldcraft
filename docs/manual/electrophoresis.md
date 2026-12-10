@@ -97,9 +97,24 @@ $$\sigma(T) = \sigma(T_{\mathrm{ref}})\bigl[1 + \alpha_T (T - T_{\mathrm{ref}})\
 where $\alpha_T \approx 0.02\,\mathrm{K}^{-1}$ (aqueous viscosity temperature coefficient,
 `conductivity_temp_coeff` / `mobility_temp_coeff`, clamped safely above $0.1$). Standard thermal boundary conditions (`temperature`)
 and loads (`convection`, `surface_flux`, `heat_source`) may be added directly to the
-electrophoresis step; the solver reports `temperature_range`, `max_temperature_rise`, nodal
+electrophoresis step; on finite-depth 2D planar channels (`plane_stress` / `plane_strain` of depth $d$),
+setting `surface_film` ($h_{\mathrm{tb}} = h_{\mathrm{top}} + h_{\mathrm{bottom}}$) and `surface_sink` ($T_\infty$) adds
+2.5D out-of-plane top/bottom plate convective cooling:
+
+$$-\nabla \cdot (k\,d\,\nabla T) + h_{\mathrm{tb}}(T - T_\infty) = d\,\sigma(\mathbf{c}, T)\,|\nabla\phi|^2.$$
+
+The solver reports `temperature_range`, `max_temperature_rise`, nodal
 `Field::Temperature` contours/probes, and reproduces parabolic center-to-wall temperature
 gradients and thermal band bowing ("smiling").
+
+## 2D planar (finite-depth / unit-depth), 2D axisymmetric, 3D slicing and SVG import
+
+To accelerate microfluidic chip and capillary simulations by 10–50× compared with full 3D meshes:
+
+- **2D finite-depth & unit-depth channels:** mesh a 2D profile (`quad4`, `quad8`, `tri3`, `tri6`) with `mesh.planar` and assign a `plane_stress` or `plane_strain` section with out-of-plane `thickness` $d$ (or `thickness = 1` for per-unit-depth infinite projection). All area integrals, currents, Joule power, elution fluxes, and edge convection scale by $d$.
+- **2D axisymmetric capillaries:** assign an `axisymmetric` section ($x = r \ge 0$, $y = z$); all volume and edge integrals automatically weight by $2\pi r\,\mathrm{d}r\,\mathrm{d}z$.
+- **Slice any 3D CAD body into 2D:** `mesh.planar` accepts `{"body": "...", "datum": "MidPlane"}` (any datum plane orientation) or `{"body": "...", "face": "..."}` (any planar face orientation), projecting the cross-section into XY, preserving 3D CAD face names as 2D edge tags, and reporting the body's inferred out-of-plane `thickness`.
+- **Import 2D SVG drawings / paths:** `mesh.planar` accepts `{"svg": "<svg>…</svg>" | "M … A … Z"}` or `{"svg_path": "chip.svg"}` (`M/L/H/V/C/S/Q/T/A/Z` paths, polygons, rects, circles).
 
 ## Geometry-agnostic sample placement and pre-solve preview
 
@@ -186,6 +201,13 @@ Run `model.electrophoresis.buffers` to inspect all built-in presets:
     seeded to 0.5 mm along the electrophoresis axis (120 × 4 × 2 = 960 hex8), discontinuous
     weak-buffer Tris–HCl (LE) / Tris–Glycine (TE) at 120 V stacking three initially diffuse dsDNA
     bands (100, 500, 1500 bp) onto the moving pH and conductivity boundary.
+  - `dna-bend-2d`: four side-by-side 2D finite-depth (2 mm) 90° 1% agarose / 1× TAE bends with
+    2 mm outer bend radius and channel widths 0.5, 1.0, 1.5, and 2.0 mm (50 µm `quad4` mesh,
+    19,348 elements), injecting sharp ~0.18 mm 100 bp and 1000 bp DNA bands from the top cathode
+    to compare racetrack skew and cross-section electropherogram broadening across channel widths.
+  - `dna-bend-pinch-2d`: four 2 mm wide, 2 mm out-of-plane depth 90° bends (2 mm outer radius)
+    with linear inner-wall ramps pinching the bend width to 2.0 (unpinched), 1.5, 1.0, and 0.5 mm,
+    showing how tapering the inner corner compensates racetrack dispersion and restores resolution.
 
 ## Commands
 

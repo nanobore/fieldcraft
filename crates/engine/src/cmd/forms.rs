@@ -1863,6 +1863,12 @@ const ELECTROPHORESIS_THERMAL_COUPLING: Field = group(
         flag("transient_heat", "Transient heat transfer")
             .help("Solve transient heat transfer alongside transport (off solves quasi-steady heat transfer at each step).")
             .def("true"),
+        num("surface_film", "Top/bottom film h_tb", D::FilmCoefficient)
+            .help("Combined top + bottom plate convective heat transfer coefficient for 2.5D finite-depth 2D channels (0 disables).")
+            .hint("0"),
+        num("surface_sink", "Top/bottom sink T_∞", D::Temperature)
+            .help("Ambient / plate sink temperature for 2.5D top/bottom surface cooling (default 25 °C).")
+            .hint("25 °C"),
     ],
 )
 .help("Tier 2c electro-thermal coupling: volumetric Joule heating Q = J·E heats the gel and feeds back into σ(T), μ(T), and D(T).");
@@ -2800,12 +2806,24 @@ pub const PLANAR: &[Field] = &[
         .help("The 2D element type.")
         .def("\"quad4\""),
     BODY,
-    topology("face", "Face", Side3::Face, "body").help("A planar face of the body to mesh.").hint("a planar face of the body"),
+    topology("face", "Face", Side3::Face, "body")
+        .help("A planar face of the body (any orientation) to project and mesh.")
+        .hint("a planar face of the body"),
+    reference("datum", "Slice datum plane", C::DatumPlane)
+        .help("Slice `body` at this datum plane and project the 2D cross-section into XY (preserving 3D face names as 2D edge tags).")
+        .hint("slice 3D body at datum plane"),
     TOLERANCE,
     table("polygon", "Polygon", D::Length, &["x", "y"], PLANAR_POINTS)
         .help("An outline to mesh instead of a face: three or more points in the XY plane, in order round it.")
         .hint("instead of a face"),
     list("holes", "Holes", &PLANAR_HOLE, PLANAR_HOLES).help("Holes in the polygon, each an outline of three or more x, y points."),
+    text("svg", "SVG drawing or path")
+        .help("2D outline as an SVG document (<svg>…) or SVG path `d` string (M/L/H/V/C/S/Q/T/A/Z) instead of a face or polygon.")
+        .hint("M 0 0 L 10 0 … Z"),
+    path("svg_path", "SVG file", false).help("Path to a 2D .svg drawing file to import and mesh."),
+    positive("svg_scale", "SVG unit scale", D::Length)
+        .help("Physical length per 1 SVG coordinate unit (defaults to 1 display length unit).")
+        .hint("1"),
     text("name", "Body name").help("Name of the new 2D body.").hint("Plane"),
     int("max_elements", "Max elements", 1, 4_000_000).help("Cap on the elements created."),
 ];
@@ -3563,6 +3581,8 @@ pub const SAMPLE: &[Field] = &[choice(
         ("crank-mirror", "Mirrored crank arm"),
         ("dna-ladder", "DNA 100 bp ladder (agarose)"),
         ("dna-itp", "DNA isotachophoresis stacking (agarose)"),
+        ("dna-bend-2d", "2D DNA bend distortion (0.5–2 mm)"),
+        ("dna-bend-pinch-2d", "2D DNA bend pinch compensation (2→0.5 mm)"),
     ],
 )
 .help("The sample model to open.")

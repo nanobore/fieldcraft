@@ -176,6 +176,22 @@ pub const SAMPLES: &[Sample] = &[
         prepare: None,
         script: |_| dna_itp(),
     },
+    Sample {
+        name: "dna-bend-2d",
+        label: "2D DNA Bend Distortion (0.5–2 mm)",
+        about: "Four side-by-side 2D finite-depth (2 mm) 90° agarose bends with 2 mm outer radius and channel widths 0.5, 1.0, 1.5, and 2.0 mm: compares racetrack skew and band broadening of sharp (~0.18 mm) 100 bp and 1000 bp DNA bands injected from the top",
+        design: None,
+        prepare: None,
+        script: |_| dna_bend_2d(),
+    },
+    Sample {
+        name: "dna-bend-pinch-2d",
+        label: "2D DNA Bend Pinch Compensation (2→0.5 mm)",
+        about: "Four 2 mm wide 2D finite-depth (2 mm) 90° bends (R_outer = 2 mm) with linear inner-wall ramps pinching the corner to 2.0 (unpinched), 1.5, 1.0, and 0.5 mm: demonstrates how tapering the inner corner compensates racetrack dispersion and restores baseline separation",
+        design: None,
+        prepare: None,
+        script: |_| dna_bend_pinch_2d(),
+    },
 ];
 
 /// The sample called `name`.
@@ -849,6 +865,270 @@ pub fn dna_itp() -> Value {
     ])
 }
 
+/// SVG path `d` string (mm) for one 90° curved microfluidic bend injecting from the top (`y = +l_in`)
+/// down to `y = 0`, curving 90° right with outer radius `r_outer = 2.0 mm` centered at `(cx, 0)`,
+/// and exiting horizontally right to `x = cx + l_out` with channel width `width_mm` (`r_inner = r_outer - width_mm`).
+fn bend_2d_svg_path(cx: f64, width_mm: f64) -> (String, &'static str) {
+    let r_out = 2.0;
+    let r_in = (r_out - width_mm).max(0.0);
+    let l_in = 2.0;
+    let l_out = 3.5;
+    if r_in > 1e-6 {
+        let d = format!(
+            "M {:.4} {:.4} L {:.4} 0 A {:.4} {:.4} 0 0 1 {:.4} {:.4} L {:.4} {:.4} L {:.4} {:.4} L {:.4} {:.4} A {:.4} {:.4} 0 0 0 {:.4} 0 L {:.4} {:.4} Z",
+            cx - r_out,
+            l_in,
+            cx - r_out,
+            r_out,
+            r_out,
+            cx,
+            -r_out,
+            cx + l_out,
+            -r_out,
+            cx + l_out,
+            -r_in,
+            cx,
+            -r_in,
+            r_in,
+            r_in,
+            cx - r_in,
+            cx - r_in,
+            l_in,
+        );
+        (d, "e4")
+    } else {
+        let d = format!(
+            "M {:.4} {:.4} L {:.4} 0 A {:.4} {:.4} 0 0 1 {:.4} {:.4} L {:.4} {:.4} L {:.4} 0 L {:.4} 0 L {:.4} {:.4} Z",
+            cx - r_out,
+            l_in,
+            cx - r_out,
+            r_out,
+            r_out,
+            cx,
+            -r_out,
+            cx + l_out,
+            -r_out,
+            cx + l_out,
+            cx,
+            cx,
+            l_in,
+        );
+        (d, "e5")
+    }
+}
+
+/// Four side-by-side 2D finite-depth (`thickness = 2.0 mm`) 90° bends (`R_outer = 2.0 mm`, channel
+/// widths 0.5, 1.0, 1.5, and 2.0 mm) in 1% agarose / 1× TAE at 15 V: injects two sharp DNA bands
+/// (100 bp and 1000 bp; σ = 0.075 mm, FWHM ≈ 0.18 mm) from the top cathode and compares racetrack
+/// skew and cross-section-averaged electropherogram broadening across all four channel widths.
+pub fn dna_bend_2d() -> Value {
+    use fieldcraft_model::{DNA_FREE_MOBILITY, REFERENCE_TEMPERATURE, dna_agarose_diffusivity};
+    let t = REFERENCE_TEMPERATURE;
+    let channels: [(&str, f64, f64, &str); 4] = [
+        ("Bend_0_5mm", 2.0, 0.5, "exit_0_5mm"),
+        ("Bend_1_0mm", 9.5, 1.0, "exit_1_0mm"),
+        ("Bend_1_5mm", 17.0, 1.5, "exit_1_5mm"),
+        ("Bend_2_0mm", 24.5, 2.0, "exit_2_0mm"),
+    ];
+    let mut cmds = vec![json!({"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}})];
+    let mut gel_faces = Vec::new();
+    let mut cathode_edges = Vec::new();
+    let mut anode_edges = Vec::new();
+    let mut detectors = Vec::new();
+    for (body, cx, width, det_name) in channels {
+        let (svg, cathode_edge) = bend_2d_svg_path(cx, width);
+        cmds.push(json!({
+            "command": "mesh.planar",
+            "params": {"svg": svg, "name": body, "kind": "quad4", "size": 0.05}
+        }));
+        gel_faces.push(json!({"body": body, "face": "area"}));
+        cathode_edges.push(json!({"body": body, "edge": cathode_edge}));
+        anode_edges.push(json!({"body": body, "edge": "e2"}));
+        cmds.push(json!({
+            "command": "model.set.create",
+            "params": {"name": det_name, "geometry": [{"body": body, "edge": "e2"}]}
+        }));
+        detectors.push(json!({"name": det_name, "kind": {"type": "set", "set": det_name}}));
+    }
+    let dna = |bp: f64| {
+        json!({
+            "name": format!("dna_{}bp", bp as u32),
+            "valence": -1.0,
+            "diffusivity": {"value": dna_agarose_diffusivity(bp, 1.0, t), "unit": "m²/s"},
+            "mobility": {"type": "dna_agarose", "base_pairs": bp, "gel_percent": 1.0, "mu0": DNA_FREE_MOBILITY},
+            "initial": {
+                "type": "distance_band",
+                "set": "cathode",
+                "distance": 0.65,
+                "sigma": 0.075,
+                "amplitude": 1.0,
+                "background": 0.0
+            },
+            "acid_base": {"type": "strong"}
+        })
+    };
+    cmds.extend([
+        json!({"command": "model.set.create", "params": {"name": "gel", "geometry": gel_faces}}),
+        json!({"command": "model.set.create", "params": {"name": "cathode", "geometry": cathode_edges}}),
+        json!({"command": "model.set.create", "params": {"name": "anode", "geometry": anode_edges}}),
+        json!({"command": "model.material.gel", "params": {"name": "Agarose1pct_TAE", "buffer": "1x-TAE", "gel": {"type": "agarose", "concentration_percent": 1.0}}}),
+        json!({"command": "model.section.create", "params": {"name": "Gel2D_2mmDepth", "set": "gel", "material": "Agarose1pct_TAE", "kind": {"type": "plane_stress", "thickness": 2.0}}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "anode_15V", "type": "electric_potential", "target": {"set": "anode"}, "value": 15.0}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "anode_out", "type": "species_outflow", "target": {"set": "anode"}}}),
+        json!({
+            "command": "model.step.create",
+            "params": {
+                "name": "Bend_Distortion_2D",
+                "procedure": {
+                    "type": "electrophoresis",
+                    "species": [dna(100.0), dna(1000.0)],
+                    "transient": {"end_time": 270.0, "increment": 1.0, "theta": 0.75, "frames": 28},
+                    "electroosmotic": false,
+                    "joule_heating": true,
+                    "temperature": 25.0,
+                    "detectors": detectors
+                },
+                "boundary_conditions": ["cathode_0V", "anode_15V", "anode_out"]
+            }
+        }),
+    ]);
+    Value::Array(cmds)
+}
+
+/// SVG path `d` string (mm) for a 2.0 mm wide 90° bend (`R_outer = 2.0 mm` centered at `(cx, 0)`)
+/// whose inner wall linearly ramps from `w = 2.0 mm` down to `bend_width_mm` (`r_in = 2.0 - bend_width_mm`)
+/// over `l_ramp = 1.6 mm` on both the entry and exit sides. Starts CCW at `(cx, l_in)` so `e1` is
+/// always the top cathode edge and `e3` is always the right anode exit edge.
+fn bend_pinch_2d_svg_path(cx: f64, bend_width_mm: f64) -> String {
+    let r_out = 2.0;
+    let r_in = (r_out - bend_width_mm).max(0.0);
+    let l_in = 3.0;
+    let l_out = 4.0;
+    let l_ramp = 1.6;
+    if r_in > 1e-6 {
+        format!(
+            "M {:.4} {:.4} L {:.4} {:.4} L {:.4} 0 A {:.4} {:.4} 0 0 1 {:.4} {:.4} L {:.4} {:.4} L {:.4} 0 L {:.4} 0 L {:.4} {:.4} A {:.4} {:.4} 0 0 0 {:.4} 0 L {:.4} {:.4} Z",
+            cx,
+            l_in,
+            cx - r_out,
+            l_in,
+            cx - r_out,
+            r_out,
+            r_out,
+            cx,
+            -r_out,
+            cx + l_out,
+            -r_out,
+            cx + l_out,
+            cx + l_ramp,
+            cx,
+            -r_in,
+            r_in,
+            r_in,
+            cx - r_in,
+            cx,
+            l_ramp,
+        )
+    } else {
+        format!(
+            "M {:.4} {:.4} L {:.4} {:.4} L {:.4} 0 A {:.4} {:.4} 0 0 1 {:.4} {:.4} L {:.4} {:.4} L {:.4} 0 L {:.4} 0 Z",
+            cx,
+            l_in,
+            cx - r_out,
+            l_in,
+            cx - r_out,
+            r_out,
+            r_out,
+            cx,
+            -r_out,
+            cx + l_out,
+            -r_out,
+            cx + l_out,
+            cx,
+        )
+    }
+}
+
+/// Four side-by-side 2.0 mm wide, 2.0 mm out-of-plane depth 90° bends (`R_outer = 2.0 mm`) with
+/// linear inner-wall ramps pinching the bend width to `2.0` (unpinched), `1.5`, `1.0`, and `0.5 mm`:
+/// demonstrates how tapering the inner wall compensates racetrack dispersion and restores baseline
+/// separation of sharp (~0.18 mm) 100 bp and 1000 bp DNA bands.
+pub fn dna_bend_pinch_2d() -> Value {
+    use fieldcraft_model::{DNA_FREE_MOBILITY, REFERENCE_TEMPERATURE, dna_agarose_diffusivity};
+    let t = REFERENCE_TEMPERATURE;
+    let channels: [(&str, f64, f64, &str); 4] = [
+        ("Pinch_2_0mm", 2.0, 2.0, "pinch_2_0mm"),
+        ("Pinch_1_5mm", 10.5, 1.5, "pinch_1_5mm"),
+        ("Pinch_1_0mm", 19.0, 1.0, "pinch_1_0mm"),
+        ("Pinch_0_5mm", 27.5, 0.5, "pinch_0_5mm"),
+    ];
+    let mut cmds = vec![json!({"command": "model.units", "params": {"system": "mm-t-s-N-MPa"}})];
+    let mut gel_faces = Vec::new();
+    let mut cathode_edges = Vec::new();
+    let mut anode_edges = Vec::new();
+    let mut detectors = Vec::new();
+    for (body, cx, bend_w, det_name) in channels {
+        let svg = bend_pinch_2d_svg_path(cx, bend_w);
+        cmds.push(json!({
+            "command": "mesh.planar",
+            "params": {"svg": svg, "name": body, "kind": "quad4", "size": 0.06}
+        }));
+        gel_faces.push(json!({"body": body, "face": "area"}));
+        cathode_edges.push(json!({"body": body, "edge": "e1"}));
+        anode_edges.push(json!({"body": body, "edge": "e3"}));
+        cmds.push(json!({
+            "command": "model.set.create",
+            "params": {"name": det_name, "geometry": [{"body": body, "edge": "e3"}]}
+        }));
+        detectors.push(json!({"name": det_name, "kind": {"type": "set", "set": det_name}}));
+    }
+    let dna = |bp: f64| {
+        json!({
+            "name": format!("dna_{}bp", bp as u32),
+            "valence": -1.0,
+            "diffusivity": {"value": dna_agarose_diffusivity(bp, 1.0, t), "unit": "m²/s"},
+            "mobility": {"type": "dna_agarose", "base_pairs": bp, "gel_percent": 1.0, "mu0": DNA_FREE_MOBILITY},
+            "initial": {
+                "type": "distance_band",
+                "set": "cathode",
+                "distance": 0.65,
+                "sigma": 0.075,
+                "amplitude": 1.0,
+                "background": 0.0
+            },
+            "acid_base": {"type": "strong"}
+        })
+    };
+    cmds.extend([
+        json!({"command": "model.set.create", "params": {"name": "gel", "geometry": gel_faces}}),
+        json!({"command": "model.set.create", "params": {"name": "cathode", "geometry": cathode_edges}}),
+        json!({"command": "model.set.create", "params": {"name": "anode", "geometry": anode_edges}}),
+        json!({"command": "model.material.gel", "params": {"name": "Agarose1pct_TAE", "buffer": "1x-TAE", "gel": {"type": "agarose", "concentration_percent": 1.0}}}),
+        json!({"command": "model.section.create", "params": {"name": "Gel2D_2mmDepth", "set": "gel", "material": "Agarose1pct_TAE", "kind": {"type": "plane_stress", "thickness": 2.0}}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "cathode_0V", "type": "electric_potential", "target": {"set": "cathode"}, "value": 0.0}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "anode_25V", "type": "electric_potential", "target": {"set": "anode"}, "value": 25.0}}),
+        json!({"command": "model.boundary_condition.create", "params": {"name": "anode_out", "type": "species_outflow", "target": {"set": "anode"}}}),
+        json!({
+            "command": "model.step.create",
+            "params": {
+                "name": "Bend_Pinch_Compensation_2D",
+                "procedure": {
+                    "type": "electrophoresis",
+                    "species": [dna(100.0), dna(1000.0)],
+                    "transient": {"end_time": 300.0, "increment": 1.5, "theta": 0.75, "frames": 31},
+                    "electroosmotic": false,
+                    "joule_heating": true,
+                    "temperature": 25.0,
+                    "detectors": detectors
+                },
+                "boundary_conditions": ["cathode_0V", "anode_25V", "anode_out"]
+            }
+        }),
+    ]);
+    Value::Array(cmds)
+}
+
 /// Six times the signed volume of the tetrahedron `p[0..4]` (positive when p3 lies on the side
 /// p0 → p1 → p2 turns counter-clockwise around).
 fn signed_volume(p: &[[f64; 3]]) -> f64 {
@@ -1012,6 +1292,130 @@ mod tests {
         assert_eq!(r_sp["selected_species"], "dna_100bp");
         s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "ph"})).unwrap();
         s.execute("results.contour", &json!({"step": "DNA_ITP_Stack", "field": "conductivity"})).unwrap();
+    }
+
+    #[test]
+    fn the_dna_bend_2d_sample_shows_wider_channel_distortion() {
+        let t_open = std::time::Instant::now();
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-bend-2d"})).unwrap();
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let info = s.execute("model.info", &json!({})).unwrap();
+        let n_nodes = info["nodes"].as_u64().unwrap();
+        let n_quads = info["elements"]["quad4"].as_u64().unwrap();
+        assert!(n_quads >= 4000, "expected fine 2D mesh, got {n_quads} quad4");
+        assert!(s.model.elements().values().all(|e| e.kind == fieldcraft_model::ElementKind::Quad4));
+        // Preview t=0 verifies sharp ~0.18 mm bands loaded cleanly near the top cathode.
+        let prev = s.execute("model.electrophoresis.preview", &json!({"step": "Bend_Distortion_2D"})).unwrap();
+        assert_eq!(prev["species"].as_array().unwrap().len(), 2);
+
+        let t_solve = std::time::Instant::now();
+        let out = s.execute("solve.electrophoresis", &json!({"step": "Bend_Distortion_2D"})).unwrap();
+        let solve_s = t_solve.elapsed().as_secs_f64();
+        eprintln!("dna-bend-2d: {n_nodes} nodes, {n_quads} quad4; mesh+setup={open_ms:.0} ms, solve={solve_s:.2} s");
+        let dets = out["detectors"].as_array().unwrap();
+        assert_eq!(dets.len(), 4);
+        let mut sigmas_1000 = Vec::new();
+        let mut resolutions = Vec::new();
+        for det in dets {
+            let name = det["name"].as_str().unwrap();
+            let sp100 = &det["species"][0];
+            let sp1000 = &det["species"][1];
+            let rt100 = sp100["retention_time"].as_f64().unwrap_or(0.0);
+            let st100 = sp100["temporal_spread"].as_f64().unwrap_or(0.0);
+            let pk100 = sp100["peak_signal"].as_f64().unwrap_or(0.0);
+            let rt1000 = sp1000["retention_time"].as_f64().unwrap_or(0.0);
+            let st1000 = sp1000["temporal_spread"].as_f64().unwrap_or(0.0);
+            let pk1000 = sp1000["peak_signal"].as_f64().unwrap_or(0.0);
+            let rs_t = det["temporal_resolutions"].as_array().and_then(|a| a.first()).and_then(|r| r["resolution"].as_f64()).unwrap_or(0.0);
+            eprintln!(
+                "  {name}: 100bp t_R={rt100:.1}s σ_t={st100:.2}s peak={pk100:.3} | 1000bp t_R={rt1000:.1}s σ_t={st1000:.2}s peak={pk1000:.3} | R_s,t={rs_t:.2}"
+            );
+            assert!(pk100 > 0.05 && pk1000 > 0.05, "{name} bands did not reach detector: pk100={pk100}, pk1000={pk1000}");
+            sigmas_1000.push(st1000);
+            resolutions.push(rs_t);
+        }
+        // Wider channels around the same R_outer = 2 mm bend produce monotonically stronger
+        // racetrack distortion (larger temporal spread σ_t and lower temporal resolution R_s,t).
+        assert!(
+            sigmas_1000[0] < sigmas_1000[1] && sigmas_1000[1] < sigmas_1000[2] && sigmas_1000[2] < sigmas_1000[3],
+            "expected monotonic 1000 bp broadening with channel width: {sigmas_1000:?}"
+        );
+        assert!(
+            sigmas_1000[3] > sigmas_1000[0] * 2.0,
+            "expected 2.0 mm bend σ_t ({:.2}s) > 2x 0.5 mm bend σ_t ({:.2}s)",
+            sigmas_1000[3],
+            sigmas_1000[0]
+        );
+        assert!(
+            resolutions[0] > resolutions[1] && resolutions[1] > resolutions[2] && resolutions[2] > resolutions[3],
+            "expected monotonic temporal resolution loss with channel width: {resolutions:?}"
+        );
+        // Also verify 3D datum slicing via mesh.planar on AgaroseChannel.
+        let mut s3 = Session::default();
+        s3.execute("file.sample", &json!({"name": "dna-ladder"})).unwrap();
+        s3.execute("geometry.datum", &json!({"name": "MidZ", "by": {"type": "offset", "plane": "xy", "offset": 2.0}})).unwrap();
+        let sliced = s3.execute("mesh.planar", &json!({"body": "AgaroseChannel", "datum": "MidZ", "size": 2.0, "kind": "quad4"})).unwrap();
+        let th = sliced["thickness"].as_f64().unwrap();
+        assert!((th - 4.0).abs() < 1e-3, "expected inferred 3D thickness 4.0 mm, got {th}");
+        let edges: Vec<&str> = sliced["edges"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(edges.contains(&"F1:-x") && edges.contains(&"F1:+x"), "expected preserved 3D face names as 2D edge tags: {edges:?}");
+    }
+
+    #[test]
+    fn the_dna_bend_pinch_2d_sample_compensates_bend_dispersion() {
+        let t_open = std::time::Instant::now();
+        let mut s = Session::default();
+        s.execute("file.sample", &json!({"name": "dna-bend-pinch-2d"})).unwrap();
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let info = s.execute("model.info", &json!({})).unwrap();
+        let n_nodes = info["nodes"].as_u64().unwrap();
+        let n_quads = info["elements"]["quad4"].as_u64().unwrap();
+        assert!(n_quads >= 10_000, "expected fine 2D pinched mesh, got {n_quads} quad4");
+
+        let t_solve = std::time::Instant::now();
+        let out = s.execute("solve.electrophoresis", &json!({"step": "Bend_Pinch_Compensation_2D"})).unwrap();
+        let solve_s = t_solve.elapsed().as_secs_f64();
+        eprintln!("dna-bend-pinch-2d: {n_nodes} nodes, {n_quads} quad4; mesh+setup={open_ms:.0} ms, solve={solve_s:.2} s");
+        let dets = out["detectors"].as_array().unwrap();
+        assert_eq!(dets.len(), 4);
+        let mut resolutions = Vec::new();
+        for det in dets {
+            let name = det["name"].as_str().unwrap();
+            let sp100 = &det["species"][0];
+            let sp1000 = &det["species"][1];
+            let rt100 = sp100["retention_time"].as_f64().unwrap_or(0.0);
+            let st100 = sp100["temporal_spread"].as_f64().unwrap_or(0.0);
+            let pk100 = sp100["peak_signal"].as_f64().unwrap_or(0.0);
+            let rt1000 = sp1000["retention_time"].as_f64().unwrap_or(0.0);
+            let st1000 = sp1000["temporal_spread"].as_f64().unwrap_or(0.0);
+            let pk1000 = sp1000["peak_signal"].as_f64().unwrap_or(0.0);
+            let rs_t = det["temporal_resolutions"].as_array().and_then(|a| a.first()).and_then(|r| r["resolution"].as_f64()).unwrap_or(0.0);
+            eprintln!(
+                "  {name}: 100bp t_R={rt100:.1}s σ_t={st100:.2}s peak={pk100:.3} | 1000bp t_R={rt1000:.1}s σ_t={st1000:.2}s peak={pk1000:.3} | R_s,t={rs_t:.2}"
+            );
+            assert!(pk100 > 0.02 && pk1000 > 0.02, "{name} bands did not reach detector: pk100={pk100}, pk1000={pk1000}");
+            resolutions.push(rs_t);
+        }
+        // Inner-wall tapering tunes the bend dispersion from under-compensated (2.0 -> 1.5 mm)
+        // through the optimal sweet spot (1.0 mm, restoring baseline separation R_s,t >= 1.5, >3x
+        // unpinched) to over-compensated (0.5 mm, still >2x unpinched).
+        assert!(
+            resolutions[1] > resolutions[0] && resolutions[2] > resolutions[1],
+            "expected R_s,t improvement from 2.0 -> 1.5 -> 1.0 mm pinch: {resolutions:?}"
+        );
+        assert!(
+            resolutions[2] >= 1.5 && resolutions[2] > resolutions[0] * 3.0,
+            "expected 1.0 mm pinch optimum R_s,t ({:.2}) >= 1.5 and > 3x unpinched ({:.2})",
+            resolutions[2],
+            resolutions[0]
+        );
+        assert!(
+            resolutions[3] > resolutions[0] * 2.0,
+            "expected 0.5 mm pinch R_s,t ({:.2}) > 2x unpinched 2.0 mm R_s,t ({:.2})",
+            resolutions[3],
+            resolutions[0]
+        );
     }
 
     #[test]

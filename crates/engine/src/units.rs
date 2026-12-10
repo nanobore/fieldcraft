@@ -546,6 +546,7 @@ pub const REPLIES: &[(&str, &[(&str, Dim)])] = &[
         ],
     ),
     ("model.electrophoresis.preview", &[("/species/*/initial_centroid", Dim::Length), ("/species/*/initial_spread", Dim::Length)]),
+    ("mesh.planar", &[("/thickness", Dim::Length)]),
     ("solve.cavity", &[("/modes/*/frequency", Dim::Hertz)]),
     (
         "solve.frequency",

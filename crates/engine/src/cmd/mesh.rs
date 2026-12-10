@@ -465,7 +465,7 @@ pub(super) fn add_tets(model: &mut fieldcraft_model::Model, body: &str, face_nam
 pub const PLANAR: CommandSpec = CommandSpec {
     id: "mesh.planar",
     label: "2D Mesh",
-    params: r#"{"size": 1.0, "kind": "quad4|quad8|tri3|tri6" (default quad4), and either "polygon": [[x, y], ...] with optional "holes": [[[x, y], ...], ...] and "name": "Plane" (the body name its tags use), or "body": "Body1", "face": "F2:top", "tolerance": 0.05 (a planar face of an open design, parallel to XY); optional "max_elements": 1000000 (1..=4000000)} — meshes the planar region with 2D elements in the XY plane (a face at z = c is meshed at z = 0) for plane stress, plane strain or axisymmetric sections (x the radius, Y the axis): free quadrilaterals (or constrained Delaunay triangles) of about `size`, mid-side nodes on the boundary for quadratic kinds. Replaces the body's mesh (as mesh.tet.generate), then adds nodes and elements after the largest existing labels and tags them: the elements with the face (polygon: face `area` of body `name`), the boundary element edges with edges named after the neighbouring face of the body (polygon: `e1`, `e2`, … side by side, the outer loop then each hole, and vertices `v1`, … at the corners), so sets on those edges carry loads and boundary conditions"#,
+    params: r#"{"size": 1.0, "kind": "quad4|quad8|tri3|tri6" (default quad4), and one of: (a) "polygon": [[x, y], ...] with optional "holes": [[[x, y], ...], ...] and "name": "Plane", (b) "svg": "<svg>…</svg>" or SVG path `d` string (or "svg_path": "chip.svg") with optional "svg_scale" (length per SVG unit, default 1 display length unit) and "name", (c) "body": "Body1", "face": "F2:top", "tolerance": 0.05 (any planar face of an open design, projected into XY), or (d) "body": "Body1", "datum": "MidPlane", "tolerance": 0.05 (slices a 3D body at a datum plane into a 2D cross-section, preserving 3D face names as 2D edge tags and reporting inferred out-of-plane `thickness`); optional "max_elements": 1000000 (1..=4000000)} — meshes the planar region with 2D elements in the XY plane for plane stress, plane strain or axisymmetric sections (x the radius, Y the axis): free quadrilaterals (or constrained Delaunay triangles) of about `size`, mid-side nodes on the boundary for quadratic kinds. Replaces the body's mesh (as mesh.tet.generate), then adds nodes and elements after the largest existing labels and tags them"#,
     form: Some(super::forms::PLANAR),
     kind: CommandKind::Model,
     requires: &[],
@@ -491,8 +491,8 @@ fn polygon(v: &Value, what: &str) -> Result<Vec<[f64; 2]>> {
 }
 
 fn planar(s: &mut Session, p: &Value) -> Result<Value> {
-    use fieldcraft_mesh::planar::{Curve, face_boundary, mesh_region};
-    use fieldcraft_model::Entity;
+    use fieldcraft_mesh::planar::{Curve, face_boundary_any_plane, mesh_region, slice_boundary, svg_loops};
+    use fieldcraft_model::{Datum, Entity};
 
     let size = p
         .get("size")
@@ -511,10 +511,20 @@ fn planar(s: &mut Session, p: &Value) -> Result<Value> {
         max_elements: optional_count(p, "max_elements", 1_000_000, 1..=PLANAR_MAX_ELEMENTS)?,
         ..Default::default()
     };
-    // The region's loops of curves, the body name, the face its elements fill, and each curve
-    // id's edge name.
-    let (loops, body, face, names): (Vec<Vec<Curve>>, String, String, BTreeMap<u32, String>) = match (p.get("polygon"), p.get("body")) {
-        (Some(outer), None) => {
+    let has_polygon = p.get("polygon").is_some();
+    let has_svg = p.get("svg").is_some() || p.get("svg_path").is_some();
+    let has_body = p.get("body").is_some();
+    let sources = usize::from(has_polygon) + usize::from(has_svg) + usize::from(has_body);
+    if sources != 1 {
+        return Err(EngineError::Params(
+            "give exactly one 2D source: `polygon` (and optional `holes`), `svg`/`svg_path`, or `body` with `face` or `datum`".into(),
+        ));
+    }
+    // The region's loops of curves, the body name, the face its elements fill, each curve id's
+    // edge name, whether corners receive vertex tags, and optional inferred 3D thickness (m).
+    let (loops, body, face, names, tag_corners, inferred_thickness): (Vec<Vec<Curve>>, String, String, BTreeMap<u32, String>, bool, Option<f64>) =
+        if has_polygon {
+            let outer = p.get("polygon").ok_or_else(|| EngineError::param("polygon", ProblemKind::Required))?;
             let mut rings = vec![polygon(outer, "polygon")?];
             if let Some(h) = p.get("holes") {
                 let list = h
@@ -544,18 +554,64 @@ fn planar(s: &mut Session, p: &Value) -> Result<Value> {
                         .collect()
                 })
                 .collect();
-            (loops, name, "area".to_string(), names)
-        }
-        (None, Some(_)) => {
+            (loops, name, "area".to_string(), names, true, None)
+        } else if has_svg {
+            let text = if p.get("svg_path").is_some() {
+                let path = super::file_param(s, p, "svg_path", fieldcraft_io::roots::Access::Read)?;
+                const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
+                let bytes = fieldcraft_io::fs::read_capped(std::path::Path::new(&path), MAX_SVG_BYTES)
+                    .map_err(|e| EngineError::Params(format!("cannot read SVG file `{path}`: {e}")))?;
+                String::from_utf8(bytes).map_err(|e| EngineError::Params(format!("SVG file `{path}` is not valid UTF-8: {e}")))?
+            } else {
+                p.get("svg")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| EngineError::Params("`svg` must be an SVG document or path string".into()))?
+                    .to_string()
+            };
+            let name = match p.get("name") {
+                None => "Plane".to_string(),
+                Some(n) => n.as_str().map(str::to_string).ok_or_else(|| EngineError::param("name", ProblemKind::NotAName))?,
+            };
+            GeometryRef::body(name.clone())?;
+            let scale = match p.get("svg_scale").and_then(Value::as_f64) {
+                Some(v) if v > 0.0 && v.is_finite() => v,
+                Some(_) => return Err(super::wrong(p, "svg_scale", ProblemKind::NotPositive)),
+                None => crate::units::to_geometry_length(
+                    s.units().to_si(fieldcraft_model::units::Quantity::Length, 1.0).map_err(|e| EngineError::Params(e.to_string()))?,
+                ),
+            };
+            let chord_tol = (size * 0.05).max(1e-7);
+            let (loops, names) = svg_loops(&text, chord_tol, scale)?;
+            (loops, name, "area".to_string(), names, true, None)
+        } else if let Some(datum_v) = p.get("datum") {
+            let datum_name = datum_v.as_str().ok_or_else(|| EngineError::param("datum", ProblemKind::NotAName))?;
+            let (origin, normal) = match s.model.datum(datum_name) {
+                Some(Datum::Plane { point, normal }) => (*point, *normal),
+                Some(_) => return Err(EngineError::Params(format!("datum `{datum_name}` is not a datum plane"))),
+                None => return Err(EngineError::Params(format!("datum plane `{datum_name}` does not exist"))),
+            };
+            let mut body_p = p.clone();
+            if body_p.get("tolerance").is_none() {
+                body_p["tolerance"] = json!((size * 0.05).max(1e-6));
+            }
+            let (shape, mesh) = super::geometry::body_mesh(s, &body_p)?;
+            let b = slice_boundary(&mesh.positions, &mesh.triangles, &mesh.tri_face, origin, normal, mesh.weld_distance)?;
+            let names = shape.faces().iter().enumerate().map(|(i, f)| (i as u32, f.name.clone())).collect();
+            let out_name = p.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| shape.name.clone());
+            GeometryRef::body(out_name.clone())?;
+            let th = (b.thickness > 0.0 && b.thickness.is_finite()).then_some(b.thickness);
+            (b.loops, out_name, format!("slice_{datum_name}"), names, false, th)
+        } else {
             let face_name = p.get("face").and_then(Value::as_str).ok_or_else(|| EngineError::param("face", ProblemKind::NotAName))?;
             let (shape, mesh) = super::geometry::body_mesh(s, p)?;
             let face = shape.face_index(face_name).ok_or_else(|| EngineError::Params(format!("body `{}` has no face `{face_name}`", shape.name)))?;
-            let b = face_boundary(&mesh.positions, &mesh.triangles, &mesh.tri_face, face, mesh.weld_distance)?;
+            let b = face_boundary_any_plane(&mesh.positions, &mesh.triangles, &mesh.tri_face, face, mesh.weld_distance)?;
             let names = shape.faces().iter().enumerate().map(|(i, f)| (i as u32, f.name.clone())).collect();
-            (b.loops, shape.name.clone(), face_name.to_string(), names)
-        }
-        _ => return Err(EngineError::Params("give either `polygon` (and `holes`) or `body` with `face` and `tolerance`".into())),
-    };
+            let out_name = p.get("name").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| shape.name.clone());
+            GeometryRef::body(out_name.clone())?;
+            let th = (b.thickness > 0.0 && b.thickness.is_finite()).then_some(b.thickness);
+            (b.loops, out_name, face_name.to_string(), names, false, th)
+        };
     let m = mesh_region(&loops, kind, size, &opts)?;
 
     // Replace the body's mesh (replace.rs); other bodies and the definitions stay.
@@ -583,15 +639,14 @@ fn planar(s: &mut Session, p: &Value) -> Result<Value> {
         };
         s.model.tag_element_edge(first_element + *e as u32, *edge, tag)?;
     }
-    let polygon_input = p.get("polygon").is_some();
-    if polygon_input {
+    if tag_corners {
         for (node, id) in &m.corners {
             let t = s.model.geometry_tag(&GeometryRef::new(body.clone(), Entity::Vertex(format!("v{id}")))?)?;
             s.model.tag_node(first_node + node, t)?;
         }
     }
     let edges: Vec<String> = tags.keys().filter_map(|id| names.get(id)).cloned().collect();
-    let reply = json!({
+    let mut reply = json!({
         "body": body,
         "face": face,
         "kind": kind.name(),
@@ -601,17 +656,20 @@ fn planar(s: &mut Session, p: &Value) -> Result<Value> {
         "first_element": first_element,
         "edges": edges,
     });
+    if let Some(th) = inferred_thickness {
+        reply["thickness"] = json!(th);
+    }
     Ok(cleared.report(s, reply))
 }
 
-/// The body `mesh.planar` fills: `body`, or the polygon's `name` (default `Plane`).
+/// The body `mesh.planar` fills: `name` if given, else `body`, else `Plane`.
 pub(super) fn planar_body(_: &Session, p: &Value) -> Result<Vec<String>> {
-    let name = match (p.get("polygon"), p.get("body")) {
-        (Some(_), None) => p.get("name").map_or(Some("Plane"), Value::as_str),
-        (None, Some(b)) => b.as_str(),
-        _ => None,
-    };
-    Ok(vec![name.ok_or_else(|| EngineError::Params("give either `polygon` or `body`".into()))?.to_string()])
+    let name = p
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| p.get("body").and_then(Value::as_str))
+        .or_else(|| (p.get("polygon").is_some() || p.get("svg").is_some() || p.get("svg_path").is_some()).then_some("Plane"));
+    Ok(vec![name.ok_or_else(|| EngineError::Params("give `polygon`, `svg`/`svg_path`, or `body`".into()))?.to_string()])
 }
 
 fn node_add(s: &mut Session, p: &Value) -> Result<Value> {

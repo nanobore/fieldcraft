@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use fieldcraft_fem::heat::face_film;
 use fieldcraft_fem::transport::{
-    ElectricPoint, TransportElement, boundary_face_weights, edge_film, edge_weights, outflow_edge_matrix, outflow_face_matrix,
+    ElectricPoint, TransportElement, boundary_face_weights, edge_film, edge_film_axisymmetric, edge_weights, edge_weights_axisymmetric,
+    outflow_edge_matrix, outflow_edge_matrix_axisymmetric, outflow_face_matrix,
 };
 use fieldcraft_fem::{DofLayout, DofSet};
 use fieldcraft_model::{
@@ -263,6 +264,7 @@ struct Elem {
     nodes: Vec<usize>,
     xyz: Vec<[f64; 3]>,
     thickness: f64,
+    axisymmetric: bool,
     conductivity: [f64; 3],
     eof_mobility: f64,
     thermal_k: [f64; 3],
@@ -271,7 +273,11 @@ struct Elem {
 
 impl Elem {
     fn kernel(&self) -> Result<TransportElement<'_>> {
-        TransportElement::new(self.kind, &self.xyz, self.thickness).map_err(|e| Error::element(self.label, e))
+        if self.axisymmetric {
+            TransportElement::new_axisymmetric(self.kind, &self.xyz).map_err(|e| Error::element(self.label, e))
+        } else {
+            TransportElement::new(self.kind, &self.xyz, self.thickness).map_err(|e| Error::element(self.label, e))
+        }
     }
 }
 
@@ -282,22 +288,25 @@ struct ElectricMesh {
     layout: DofLayout,
     dim: usize,
     default_thickness: f64,
+    axisymmetric: bool,
 }
 
 impl ElectricMesh {
     fn new(model: &Model, resolved: &Resolved, max_dofs: usize, require_electric: bool, require_thermal: bool) -> Result<ElectricMesh> {
         let mut raw = Vec::new();
         let mut dim: Option<usize> = None;
+        let mut axisymmetric: Option<bool> = None;
         let mut default_thickness = 1.0;
         for (name, section) in model.sections() {
-            let (el_dim, thickness) = match section.kind {
-                SectionKind::Solid {} => (3, 1.0),
+            let (el_dim, thickness, is_axi) = match section.kind {
+                SectionKind::Solid {} => (3, 1.0, false),
                 SectionKind::PlaneStress { thickness }
                 | SectionKind::PlaneStrain { thickness }
-                | SectionKind::GeneralizedPlaneStrain { thickness } => (2, thickness),
+                | SectionKind::GeneralizedPlaneStrain { thickness } => (2, thickness, false),
+                SectionKind::Axisymmetric { .. } => (2, 1.0, true),
                 _ => {
                     return Err(Error::NotSupported(format!(
-                        "electric conduction in {} sections (section `{name}`); 2D planar and 3D solid elements are supported",
+                        "electric conduction in {} sections (section `{name}`); 2D planar, 2D axisymmetric and 3D solid elements are supported",
                         section.kind.name()
                     )));
                 }
@@ -309,6 +318,15 @@ impl ElectricMesh {
             } else {
                 dim = Some(el_dim);
                 default_thickness = thickness;
+            }
+            if let Some(prev_axi) = axisymmetric {
+                if prev_axi != is_axi {
+                    return Err(Error::NotSupported(
+                        "mixing axisymmetric and non-axisymmetric sections in one electric/electrophoresis step is not supported".into(),
+                    ));
+                }
+            } else {
+                axisymmetric = Some(is_axi);
             }
             let material = model
                 .material(&section.material)
@@ -351,13 +369,25 @@ impl ElectricMesh {
             .iter()
             .map(|l| model.node(*l).map(|n| n.xyz).ok_or_else(|| Error::Invalid(format!("node {l} is missing"))))
             .collect::<Result<_>>()?;
+        let is_axi = axisymmetric.unwrap_or(false);
         let mut elements = Vec::with_capacity(raw.len());
         for (label, kind, nodes, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp) in raw {
             let idx: Vec<usize> = nodes.iter().filter_map(|n| layout.node(*n)).collect();
             let el_xyz = idx.iter().filter_map(|i| xyz.get(*i).copied()).collect();
-            elements.push(Elem { label, kind, nodes: idx, xyz: el_xyz, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp });
+            elements.push(Elem {
+                label,
+                kind,
+                nodes: idx,
+                xyz: el_xyz,
+                thickness,
+                axisymmetric: is_axi,
+                conductivity,
+                eof_mobility,
+                thermal_k,
+                thermal_rho_cp,
+            });
         }
-        Ok(ElectricMesh { labels, xyz, elements, layout, dim: dim.unwrap_or(3), default_thickness })
+        Ok(ElectricMesh { labels, xyz, elements, layout, dim: dim.unwrap_or(3), default_thickness, axisymmetric: is_axi })
     }
 
     fn node_of(&self, what: &str, label: u32) -> Result<usize> {
@@ -431,7 +461,8 @@ fn add_boundary_flux(
                 .ok()
                 .and_then(|i| mesh.elements.get(i))
                 .map_or(mesh.default_thickness, |e| e.thickness);
-            let w = edge_weights(&xyz, thickness).map_err(|e| Error::element(edge.element, e))?;
+            let w = if mesh.axisymmetric { edge_weights_axisymmetric(&xyz) } else { edge_weights(&xyz, thickness) }
+                .map_err(|e| Error::element(edge.element, e))?;
             for (&i, &wi) in idx.iter().zip(&w) {
                 if let Some(slot) = rhs.get_mut(i) {
                     *slot += wi * flux_value;
@@ -867,7 +898,12 @@ fn add_outflow_boundary(
                     [mu * e_el[0], mu * e_el[1], mu * e_el[2]]
                 })
                 .collect();
-            let (b_mat, fw) = outflow_edge_matrix(&xyz, &vel, el.thickness, elem_centroid(el)).map_err(|err| Error::element(ed.element, err))?;
+            let (b_mat, fw) = if el.axisymmetric {
+                outflow_edge_matrix_axisymmetric(&xyz, &vel, elem_centroid(el))
+            } else {
+                outflow_edge_matrix(&xyz, &vel, el.thickness, elem_centroid(el))
+            }
+            .map_err(|err| Error::element(ed.element, err))?;
             add_block(a_mat, transport_layout, &idx, DofSet::CONCENTRATION, &b_mat.data)?;
             for (&i, &w) in idx.iter().zip(&fw) {
                 if let Some(slot) = flux_w.get_mut(i) {
@@ -1404,6 +1440,17 @@ impl ThermalSystem {
             let kernel = el.kernel()?;
             let ke = kernel.conduction(el.thermal_k).map_err(|e| Error::element(el.label, e))?;
             add_block(&mut k_t, &t_layout, &el.nodes, DofSet::TEMPERATURE, &ke.data)?;
+            // 2.5D top/bottom wall convective cooling on finite-depth 2D planar channels:
+            // adds H_ab = ∫ h_tb N_a N_b dA and f_a = ∫ h_tb T_sink N_a dA.
+            if mesh.dim == 2 && !mesh.axisymmetric && tc.surface_film > 0.0 {
+                let (h_tb, fw_tb) = kernel.planar_surface_convection(tc.surface_film).map_err(|e| Error::element(el.label, e))?;
+                add_block(&mut k_t, &t_layout, &el.nodes, DofSet::TEMPERATURE, &h_tb.data)?;
+                for (&i, &wi) in el.nodes.iter().zip(&fw_tb) {
+                    if let Some(slot) = base_rhs.get_mut(i) {
+                        *slot += wi * tc.surface_sink;
+                    }
+                }
+            }
             if let Some(c_mat) = c_t.as_mut() {
                 if !(el.thermal_rho_cp > 0.0 && el.thermal_rho_cp.is_finite()) {
                     return Err(Error::Invalid(format!(
@@ -1455,9 +1502,12 @@ impl ThermalSystem {
                                 .ok_or_else(|| Error::Invalid(format!("load `{name}`: element {} edge {} is missing", ed.element, ed.edge)))?;
                             let idx: Vec<usize> = labels.iter().map(|l| mesh.node_of(&format!("load `{name}`"), *l)).collect::<Result<_>>()?;
                             let xyz: Vec<[f64; 3]> = idx.iter().filter_map(|&i| mesh.xyz.get(i).copied()).collect();
-                            let h_mat = edge_film(&xyz, mesh.default_thickness, *film).map_err(|e| Error::element(ed.element, e))?;
+                            let h_mat =
+                                if mesh.axisymmetric { edge_film_axisymmetric(&xyz, *film) } else { edge_film(&xyz, mesh.default_thickness, *film) }
+                                    .map_err(|e| Error::element(ed.element, e))?;
                             add_block(&mut k_t, &t_layout, &idx, DofSet::TEMPERATURE, &h_mat.data)?;
-                            let w = edge_weights(&xyz, mesh.default_thickness).map_err(|e| Error::element(ed.element, e))?;
+                            let w = if mesh.axisymmetric { edge_weights_axisymmetric(&xyz) } else { edge_weights(&xyz, mesh.default_thickness) }
+                                .map_err(|e| Error::element(ed.element, e))?;
                             for (&i, &wi) in idx.iter().zip(&w) {
                                 if let Some(slot) = base_rhs.get_mut(i) {
                                     *slot += wi * film * sink;
@@ -1607,6 +1657,7 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
             layout: mesh.layout.clone(),
             dim: mesh.dim,
             default_thickness: mesh.default_thickness,
+            axisymmetric: mesh.axisymmetric,
         };
         for el in &mut unit_mesh.elements {
             el.conductivity = [1.0, 1.0, 1.0];

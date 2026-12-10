@@ -92,14 +92,17 @@ pub fn supg_upwind(pe: f64) -> f64 {
     (coth - 1.0 / pe).clamp(0.0, 1.0)
 }
 
-/// A 2D planar or 3D solid element for ohmic electric conduction and SUPG species transport.
+/// A 2D planar, 2D axisymmetric (`x = r >= 0`, `y = z`, weight `2πr`), or 3D solid element for
+/// ohmic electric conduction and SUPG species transport.
 #[derive(Debug, Clone, Copy)]
 pub struct TransportElement<'a> {
     pub kind: ElementKind,
     basis: Basis,
     xyz: &'a [[f64; 3]],
-    /// Out-of-plane thickness in 2D (metres); 1.0 in 3D.
+    /// Out-of-plane thickness in 2D planar (metres); 1.0 in 3D or axisymmetric.
     thickness: f64,
+    /// Cylindrical axisymmetry about the Y axis (`x = r >= 0`, `dΩ = 2π r dr dz`).
+    axisymmetric: bool,
     full: Rule,
     mass: Rule,
 }
@@ -116,7 +119,35 @@ impl<'a> TransportElement<'a> {
         }
         fieldcraft_model::check_coordinates(xyz.as_flattened()).map_err(|e| Error::Invalid(e.to_string()))?;
         let scale = if basis.dim() == 2 { thickness } else { 1.0 };
-        Ok(TransportElement { kind, basis, xyz, thickness: scale, full, mass })
+        Ok(TransportElement { kind, basis, xyz, thickness: scale, axisymmetric: false, full, mass })
+    }
+
+    /// Construct a 2D axisymmetric transport element in the `(r, z) = (x, y)` half-plane (`x >= 0`).
+    pub fn new_axisymmetric(kind: ElementKind, xyz: &'a [[f64; 3]]) -> Result<TransportElement<'a>> {
+        let (full, mass) = rules(kind)?;
+        let basis = Basis::of(kind);
+        if basis.dim() != 2 {
+            return Err(Error::NotSupported(format!("axisymmetric transport requires 2D elements, got `{}`", kind.name())));
+        }
+        if xyz.len() != basis.count() {
+            return Err(Error::Invalid(format!("a {} element has {} nodes, got {}", kind.name(), basis.count(), xyz.len())));
+        }
+        fieldcraft_model::check_coordinates(xyz.as_flattened()).map_err(|e| Error::Invalid(e.to_string()))?;
+        const NEG_RADIUS_TOL: f64 = -1e-12; // unit-factors: round-off tolerance on r = 0 axis
+        if xyz.iter().any(|p| p[0] < NEG_RADIUS_TOL) {
+            return Err(Error::Invalid("axisymmetric element nodes must have non-negative radial coordinate x >= 0".into()));
+        }
+        Ok(TransportElement { kind, basis, xyz, thickness: 1.0, axisymmetric: true, full, mass })
+    }
+
+    /// Radial coordinate `r = Σ N_a x_a` at a quadrature point (non-negative).
+    fn radius_at(&self, vals: &[f64]) -> f64 {
+        vals.iter().zip(self.xyz).map(|(&ni, x)| ni * x[0]).sum::<f64>().max(0.0)
+    }
+
+    /// Out-of-plane quadrature factor: `2πr` for axisymmetric, `thickness` for 2D planar, `1.0` for 3D.
+    fn weight_scale(&self, vals: &[f64]) -> f64 {
+        if self.axisymmetric { 2.0 * std::f64::consts::PI * self.radius_at(vals) } else { self.thickness }
     }
 
     pub fn nodes(&self) -> usize {
@@ -134,7 +165,7 @@ impl<'a> TransportElement<'a> {
         for p in self.full.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let grads = g.gradients();
             for (i, gi) in grads.iter().enumerate() {
                 for (j, gj) in grads.iter().enumerate() {
@@ -152,7 +183,7 @@ impl<'a> TransportElement<'a> {
         for p in self.mass.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let vals = s.values();
             for (i, &a) in vals.iter().enumerate() {
                 for (j, &b) in vals.iter().enumerate() {
@@ -169,12 +200,46 @@ impl<'a> TransportElement<'a> {
         for p in self.mass.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             for (slot, &na) in out.iter_mut().zip(s.values()) {
                 *slot += w * na;
             }
         }
         Ok(out)
+    }
+
+    /// 2.5D top/bottom surface convective cooling matrix `H_ab = ∫ h_tb N_a N_b dA` and linear
+    /// load weights `f_a = ∫ h_tb N_a dA` over a 2D planar element's in-plane area `dA` (without
+    /// multiplying by `thickness`, because `h_tb = h_top + h_bottom` acts on the top and bottom
+    /// faces of the finite-depth channel).
+    pub fn planar_surface_convection(&self, film: f64) -> Result<(Matrix, Vec<f64>)> {
+        if self.dim() != 2 || self.axisymmetric {
+            return Err(Error::NotSupported("2.5D top/bottom surface convection applies only to 2D planar sections".into()));
+        }
+        if !(film >= 0.0 && film.is_finite()) {
+            return Err(Error::Invalid(format!("surface film coefficient must be non-negative and finite, got {film}")));
+        }
+        let n = self.nodes();
+        let mut mat = Matrix::zeros(n);
+        let mut weights = vec![0.0; n];
+        if film == 0.0 {
+            return Ok((mat, weights));
+        }
+        for p in self.mass.points() {
+            let s = self.basis.eval(p.xi);
+            let g = self.basis.gradients(&s, self.xyz)?;
+            let w = g.det * p.weight * film;
+            let vals = s.values();
+            for (i, &a) in vals.iter().enumerate() {
+                if let Some(slot) = weights.get_mut(i) {
+                    *slot += w * a;
+                }
+                for (j, &b) in vals.iter().enumerate() {
+                    mat.add(i, j, w * a * b);
+                }
+            }
+        }
+        Ok((mat, weights))
     }
 
     /// Conduction stiffness K = ∫ ∇Nᵀ σ(x) ∇N dΩ for spatially varying isotropic nodal
@@ -192,7 +257,7 @@ impl<'a> TransportElement<'a> {
             if !(sigma > 0.0 && sigma.is_finite()) {
                 return Err(Error::Invalid(format!("interpolated conductivity must be positive and finite, got {sigma}")));
             }
-            let w = g.det * p.weight * self.thickness * sigma;
+            let w = g.det * p.weight * self.weight_scale(s.values()) * sigma;
             let grads = g.gradients();
             for (i, gi) in grads.iter().enumerate() {
                 for (j, gj) in grads.iter().enumerate() {
@@ -223,7 +288,7 @@ impl<'a> TransportElement<'a> {
                 e[2] -= gi[2] * ph;
             }
             let q = sigma * (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
-            let w = g.det * p.weight * self.thickness * q;
+            let w = g.det * p.weight * self.weight_scale(s.values()) * q;
             for (slot, &ni) in rhs.iter_mut().zip(s.values()) {
                 *slot += w * ni;
             }
@@ -248,7 +313,7 @@ impl<'a> TransportElement<'a> {
         for p in self.full.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let z_eff: f64 = s.values().iter().zip(nodal_z_eff).map(|(&ni, &zi)| ni * zi).sum();
             let grads = g.gradients();
             let mut grad_c = [0.0; 3];
@@ -276,7 +341,7 @@ impl<'a> TransportElement<'a> {
         for p in self.full.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let mut e = [0.0; 3];
             for (gi, &ph) in g.gradients().iter().zip(phi) {
                 e[0] -= gi[0] * ph;
@@ -305,7 +370,7 @@ impl<'a> TransportElement<'a> {
         for p in self.full.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let sigma: f64 = s.values().iter().zip(nodal_sigma).map(|(&ni, &si)| ni * si).sum();
             let (mut grad, mut xyz) = ([0.0; 3], [0.0; 3]);
             for ((gi, &ph), (&ni, xi)) in g.gradients().iter().zip(phi).zip(s.values().iter().zip(self.xyz)) {
@@ -333,7 +398,7 @@ impl<'a> TransportElement<'a> {
         for p in self.full.points() {
             let s = self.basis.eval(p.xi);
             let g = self.basis.gradients(&s, self.xyz)?;
-            let w = g.det * p.weight * self.thickness;
+            let w = g.det * p.weight * self.weight_scale(s.values());
             let (mut grad, mut xyz) = ([0.0; 3], [0.0; 3]);
             for ((gi, &ph), (&ni, xi)) in g.gradients().iter().zip(phi).zip(s.values().iter().zip(self.xyz)) {
                 for c in 0..3 {
@@ -398,16 +463,18 @@ impl<'a> TransportElement<'a> {
             let (vals, grads, laps, w) = if needs_laplacian {
                 let s2 = self.basis.eval2(p.xi);
                 let h = self.basis.hessians(&s2, self.xyz)?;
-                let w = h.gradients.det * p.weight * self.thickness;
+                let w = h.gradients.det * p.weight * self.weight_scale(s2.shape.values());
+                let r = if self.axisymmetric { self.radius_at(s2.shape.values()) } else { 0.0 };
                 let mut l = [0.0; crate::shape::MAX_NODES];
-                for (slot, hess) in l.iter_mut().zip(h.hessians()) {
-                    *slot = hess[0][0] + hess[1][1] + hess[2][2];
+                for ((slot, hess), gi) in l.iter_mut().zip(h.hessians()).zip(h.gradients.gradients()) {
+                    let cyl = if self.axisymmetric && r > 1e-12 { gi[0] / r } else { 0.0 };
+                    *slot = hess[0][0] + hess[1][1] + hess[2][2] + cyl;
                 }
                 (s2.shape, h.gradients, l, w)
             } else {
                 let s = self.basis.eval(p.xi);
                 let g = self.basis.gradients(&s, self.xyz)?;
-                let w = g.det * p.weight * self.thickness;
+                let w = g.det * p.weight * self.weight_scale(s.values());
                 (s, g, [0.0; crate::shape::MAX_NODES], w)
             };
             let n_vals = vals.values();
@@ -466,6 +533,15 @@ impl<'a> TransportElement<'a> {
 /// Boundary nodal integration weights ∫ N dΓ on a 2D element edge (`Line2` or `Line3`) with
 /// out-of-plane `thickness` (metres).
 pub fn edge_weights(xyz: &[[f64; 3]], thickness: f64) -> Result<Vec<f64>> {
+    edge_weights_scaled(xyz, thickness, false)
+}
+
+/// Boundary nodal integration weights ∫ N (2π r) ds on a 2D axisymmetric element edge (`Line2` or `Line3`).
+pub fn edge_weights_axisymmetric(xyz: &[[f64; 3]]) -> Result<Vec<f64>> {
+    edge_weights_scaled(xyz, 1.0, true)
+}
+
+fn edge_weights_scaled(xyz: &[[f64; 3]], thickness: f64, axisymmetric: bool) -> Result<Vec<f64>> {
     if !(thickness > 0.0 && thickness.is_finite()) {
         return Err(Error::Invalid(format!("edge thickness must be positive and finite, got {thickness}")));
     }
@@ -487,7 +563,13 @@ pub fn edge_weights(xyz: &[[f64; 3]], thickness: f64) -> Result<Vec<f64>> {
         if !(ds > 0.0 && ds.is_finite()) {
             return Err(Error::Degenerate("a boundary edge is collapsed (zero length)".into()));
         }
-        let w = ds * weight * thickness;
+        let scale = if axisymmetric {
+            let r = s.values().iter().zip(xyz).map(|(&ni, x)| ni * x[0]).sum::<f64>().max(0.0);
+            2.0 * std::f64::consts::PI * r
+        } else {
+            thickness
+        };
+        let w = ds * weight * scale;
         for (fi, &ni) in f.iter_mut().zip(s.values()) {
             *fi += w * ni;
         }
@@ -557,6 +639,21 @@ pub fn outflow_face_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], elem_centroid: [f
 /// elution flux weights `w_a = ∫ max(v · n, 0) N_a t ds` on a 2D element edge (`Line2` or `Line3`)
 /// in the XY plane with out-of-plane `thickness` (metres), oriented away from `elem_centroid`.
 pub fn outflow_edge_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], thickness: f64, elem_centroid: [f64; 3]) -> Result<(Matrix, Vec<f64>)> {
+    outflow_edge_matrix_scaled(xyz, vel, thickness, false, elem_centroid)
+}
+
+/// Axisymmetric open advective outflow boundary matrix (`2πr` radial weight) on a 2D boundary edge.
+pub fn outflow_edge_matrix_axisymmetric(xyz: &[[f64; 3]], vel: &[[f64; 3]], elem_centroid: [f64; 3]) -> Result<(Matrix, Vec<f64>)> {
+    outflow_edge_matrix_scaled(xyz, vel, 1.0, true, elem_centroid)
+}
+
+fn outflow_edge_matrix_scaled(
+    xyz: &[[f64; 3]],
+    vel: &[[f64; 3]],
+    thickness: f64,
+    axisymmetric: bool,
+    elem_centroid: [f64; 3],
+) -> Result<(Matrix, Vec<f64>)> {
     let n = xyz.len();
     if vel.len() != n {
         return Err(Error::Invalid(format!("outflow edge has {n} nodes but {} velocities", vel.len())));
@@ -601,7 +698,8 @@ pub fn outflow_edge_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], thickness: f64, e
         if vn == 0.0 {
             continue;
         }
-        let w = ds * weight * thickness * vn;
+        let scale = if axisymmetric { 2.0 * std::f64::consts::PI * xq[0].max(0.0) } else { thickness };
+        let w = ds * weight * scale * vn;
         for (i, &a) in nv.iter().enumerate() {
             if let Some(slot) = flux_w.get_mut(i) {
                 *slot += w * a;
@@ -617,6 +715,15 @@ pub fn outflow_edge_matrix(xyz: &[[f64; 3]], vel: &[[f64; 3]], thickness: f64, e
 /// 2D convection film matrix `H_ab = h ∫ N_a N_b t ds` on a 2D boundary edge (`Line2` or `Line3`)
 /// in the XY plane with out-of-plane `thickness` (m) and film coefficient `film` (W/(m²·K)).
 pub fn edge_film(xyz: &[[f64; 3]], thickness: f64, film: f64) -> Result<Matrix> {
+    edge_film_scaled(xyz, thickness, false, film)
+}
+
+/// 2D axisymmetric convection film matrix `H_ab = h ∫ N_a N_b (2π r) ds` on a boundary edge.
+pub fn edge_film_axisymmetric(xyz: &[[f64; 3]], film: f64) -> Result<Matrix> {
+    edge_film_scaled(xyz, 1.0, true, film)
+}
+
+fn edge_film_scaled(xyz: &[[f64; 3]], thickness: f64, axisymmetric: bool, film: f64) -> Result<Matrix> {
     let n = xyz.len();
     if !(thickness > 0.0 && thickness.is_finite()) {
         return Err(Error::Invalid(format!("edge thickness must be positive and finite, got {thickness}")));
@@ -639,8 +746,14 @@ pub fn edge_film(xyz: &[[f64; 3]], thickness: f64, film: f64) -> Result<Matrix> 
         if !(ds > 0.0 && ds.is_finite()) {
             return Err(Error::Degenerate("a convection edge is collapsed (zero length)".into()));
         }
-        let w = weight * ds * thickness * film;
         let nv = s.values();
+        let scale = if axisymmetric {
+            let r = nv.iter().zip(xyz).map(|(&ni, x)| ni * x[0]).sum::<f64>().max(0.0);
+            2.0 * std::f64::consts::PI * r
+        } else {
+            thickness
+        };
+        let w = weight * ds * scale * film;
         for (i, &a) in nv.iter().enumerate() {
             for (j, &b) in nv.iter().enumerate() {
                 mat.add(i, j, w * a * b);
@@ -727,5 +840,30 @@ mod tests {
         assert!((w3[0] - area / 6.0).abs() < 1e-16);
         assert!((w3[1] - area / 6.0).abs() < 1e-16);
         assert!((w3[2] - 4.0 * area / 6.0).abs() < 1e-16);
+    }
+
+    #[test]
+    fn axisymmetric_volume_and_25d_surface_convection_match_exact_integrals() {
+        // Annular cylinder r in [1, 2] mm, z in [0, 3] mm -> exact volume π (2² - 1²) * 3 = 9π mm³.
+        let quad = [[0.001, 0.0, 0.0], [0.002, 0.0, 0.0], [0.002, 0.003, 0.0], [0.001, 0.003, 0.0]];
+        let axi = TransportElement::new_axisymmetric(ElementKind::Quad4, &quad).unwrap();
+        let vol: f64 = axi.nodal_weights().unwrap().into_iter().sum();
+        let exact_vol = std::f64::consts::PI * (0.002_f64.powi(2) - 0.001_f64.powi(2)) * 0.003;
+        assert!((vol - exact_vol).abs() < 1e-18, "vol={vol}, exact={exact_vol}");
+        // Negative radius rejected.
+        let bad = [[-0.001, 0.0, 0.0], [0.001, 0.0, 0.0], [0.001, 0.001, 0.0], [-0.001, 0.001, 0.0]];
+        assert!(TransportElement::new_axisymmetric(ElementKind::Quad4, &bad).is_err());
+        // Outer cylindrical wall edge at r = 2 mm, height 3 mm -> area 2π (0.002)(0.003).
+        let ew = edge_weights_axisymmetric(&[[0.002, 0.0, 0.0], [0.002, 0.003, 0.0]]).unwrap();
+        let exact_wall = 2.0 * std::f64::consts::PI * 0.002 * 0.003;
+        assert!(((ew[0] + ew[1]) - exact_wall).abs() < 1e-18);
+        // 2.5D top/bottom surface convection integrates h_tb over in-plane area (independent of thickness).
+        let planar = TransportElement::new(ElementKind::Quad4, &quad, 0.005).unwrap();
+        let (h_mat, fw) = planar.planar_surface_convection(50.0).unwrap();
+        let area = 0.001 * 0.003;
+        let fw_sum: f64 = fw.iter().sum();
+        assert!((fw_sum - 50.0 * area).abs() < 1e-18);
+        let h_sum: f64 = h_mat.mul_vec(&[1.0; 4]).into_iter().sum();
+        assert!((h_sum - 50.0 * area).abs() < 1e-18);
     }
 }
