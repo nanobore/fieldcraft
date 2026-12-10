@@ -186,10 +186,10 @@ Run `model.electrophoresis.buffers` to inspect all built-in presets:
   - `dna_page`: dsDNA Ferguson sieving in native polyacrylamide (Stellwagen 1983).
   - `sds_page_protein`: SDS–polypeptide Ferguson sieving by molecular mass in kDa
     (Shapiro et al. 1967; Rodbard & Chrambach 1970).
-- **Ions and dyes:** Tris⁺ ($\text{p}K_a = 8.06$), Borate⁻ ($\text{p}K_a = 9.24$),
+- **Ions and dyes:** Tris⁺ ($\text{p}K_a = 8.06$), Bis-Tris⁺ ($\text{p}K_a = 6.46$), Borate⁻ ($\text{p}K_a = 9.24$),
   Acetate⁻ ($\text{p}K_a = 4.76$), Glycinate⁻ ($\text{p}K_a = 9.78$), HEPES⁻ ($\text{p}K_a = 7.55$),
   MOPS⁻ ($\text{p}K_a = 7.20$), Cl⁻, Na⁺, K⁺, SDS⁻, EDTA, Bromophenol Blue, Xylene Cyanol
-  (Hirokawa et al. 1983), with Nernst–Einstein diffusivities.
+  (Hirokawa et al. 1983; Hachmann & Amshey 2005), with Nernst–Einstein diffusivities.
 - **Standard ladders:** `dna-100bp` (100–1500 bp), `dna-1kb` (250–10000 bp),
   `protein-sds-page` (15–130 kDa).
 - **Built-in CAD-backed samples:**
@@ -246,3 +246,4 @@ Run `model.electrophoresis.buffers` to inspect all built-in presets:
 - J.-L. Viovy, *Electrophoresis of DNA and other polyelectrolytes: Physical mechanisms*, Rev. Mod. Phys. 72:813–872, 2000.
 - J. R. Brody, S. E. Kern, *History and principles of conductive media for standard DNA electrophoresis*, Anal. Biochem. 333(1):1–13, 2004.
 - T. Hirokawa et al., *Table of isotachophoretic indices*, J. Chromatogr. A 271:D1–D106, 1983.
+- J. P. Hachmann, J. W. Amshey, *Models of protein modification in Tris-glycine and neutral pH Bis-Tris gels during electrophoresis*, Anal. Biochem. 342(2):237–245, 2005.

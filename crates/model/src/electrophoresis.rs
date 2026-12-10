@@ -1328,6 +1328,7 @@ impl Species {
 #[serde(rename_all = "snake_case")]
 pub enum IonPreset {
     Tris,
+    BisTris,
     Borate,
     Acetate,
     Glycinate,
@@ -1343,8 +1344,9 @@ pub enum IonPreset {
 }
 
 impl IonPreset {
-    pub const ALL: [IonPreset; 13] = [
+    pub const ALL: [IonPreset; 14] = [
         IonPreset::Tris,
+        IonPreset::BisTris,
         IonPreset::Borate,
         IonPreset::Acetate,
         IonPreset::Glycinate,
@@ -1363,6 +1365,8 @@ impl IonPreset {
     pub fn data(self) -> (&'static str, f64, f64) {
         match self {
             IonPreset::Tris => ("Tris", 1.0, 2.95e-8),
+            // Bis-Tris (25 °C; Hirokawa et al. 1983; Hachmann & Amshey, Anal. Biochem. 342:237-245, 2005).
+            IonPreset::BisTris => ("BisTris", 1.0, 2.60e-8),
             IonPreset::Borate => ("Borate", -1.0, -3.37e-8),
             IonPreset::Acetate => ("Acetate", -1.0, -4.24e-8),
             IonPreset::Glycinate => ("Glycinate", -1.0, -3.74e-8),
@@ -1384,6 +1388,7 @@ impl IonPreset {
     pub fn acid_base(self) -> AcidBase {
         match self {
             IonPreset::Tris => AcidBase::WeakBase { pka: 8.06 },
+            IonPreset::BisTris => AcidBase::WeakBase { pka: 6.46 },
             IonPreset::Borate => AcidBase::WeakAcid { pka: 9.24 },
             IonPreset::Acetate => AcidBase::WeakAcid { pka: 4.76 },
             IonPreset::Glycinate => AcidBase::WeakAcid { pka: 9.78 },

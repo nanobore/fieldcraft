@@ -3,6 +3,7 @@
 /dist/
 /.agent-files/
 /worktrees/
+/previews/
 *~
 .DS_Store
 *.swp
