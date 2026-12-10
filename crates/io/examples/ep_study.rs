@@ -4,7 +4,9 @@
 //! from saved `.fieldcraft` files without re-running the solver.
 //!
 //! Usage:
+//!   cargo run -p fieldcraft-io --example ep_study -- run-spec <spec.json> [out_dir]
 //!   cargo run -p fieldcraft-io --example ep_study -- buffers [out_dir]
+//!   cargo run -p fieldcraft-io --example ep_study -- loading-buffers [out_dir]
 //!   cargo run -p fieldcraft-io --example ep_study -- tg-depths [out_dir]
 //!   cargo run -p fieldcraft-io --example ep_study -- tg-voltages [out_dir]
 //!   cargo run -p fieldcraft-io --example ep_study -- plot-components <file.fieldcraft> [out_dir]
@@ -14,18 +16,20 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use fieldcraft_io::{Extras, Geometry, JournalHeader, View, results as io_results};
 use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
 use fieldcraft_model::{
     AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Electrophoresis, ElectrophoresisNonlinear, ElectrophoresisTransient,
-    ElementEdge, ElementKind, GelKind, InitialConcentration, IonPreset, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind,
-    Set, Species, Step, Target, ThermalCoupling, dna_page_diffusivity, gel_material,
+    ElementEdge, ElementKind, FARADAY, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE,
+    Section, SectionKind, Set, Species, Step, Target, ThermalCoupling, dna_agarose_diffusivity, dna_page_diffusivity, gel_material,
 };
 use fieldcraft_solver::{ElectrophoresisResult, Limits, StepResult, solve_electrophoresis};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
+use serde::{Deserialize, Serialize};
 
 const CHANNEL_LEN_M: f64 = 0.030; // 30 mm
 const CHANNEL_WID_M: f64 = 0.002; // 2 mm
@@ -53,6 +57,494 @@ const LADDER_100BP: [(f64, f64); 12] = [
 
 fn to_mm(meters: f64) -> f64 {
     DisplaySystem::new(Preset::MmTonneS).express(Quantity::Length, meters).unwrap_or(meters)
+}
+
+fn from_mm(mm: f64) -> f64 {
+    DisplaySystem::new(Preset::MmTonneS).to_si(Quantity::Length, mm).unwrap_or(mm)
+}
+
+// ---- External JSON study specification (for private R&D repos outside FieldCraft) ----
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StudySpecFile {
+    title: String,
+    #[serde(default)]
+    equal_volt_hours: bool,
+    #[serde(default = "default_true")]
+    plot_all_components: bool,
+    #[serde(default = "default_key_frame_count")]
+    key_frame_count: usize,
+    #[serde(default)]
+    channel: ChannelSpecJson,
+    #[serde(default)]
+    gel: GelSpecJson,
+    #[serde(default)]
+    ladder: Option<Vec<LadderBandJson>>,
+    cases: Vec<CaseSpecJson>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_key_frame_count() -> usize {
+    5
+}
+fn default_len_mm() -> f64 {
+    30.0
+}
+fn default_wid_mm() -> f64 {
+    2.0
+}
+fn default_depth_mm() -> f64 {
+    2.0
+}
+fn default_nx() -> usize {
+    300
+}
+fn default_ny() -> usize {
+    1
+}
+fn default_gel_kind() -> String {
+    "page".into()
+}
+fn default_gel_pct() -> f64 {
+    6.0
+}
+fn default_crosslinker() -> f64 {
+    2.6
+}
+fn default_theta() -> f64 {
+    0.6
+}
+fn default_surface_film() -> f64 {
+    2000.0
+}
+fn default_amp() -> f64 {
+    1.0
+}
+fn default_plug_shape() -> String {
+    "box".into()
+}
+fn default_step_x_mm() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelSpecJson {
+    #[serde(default = "default_len_mm")]
+    length_mm: f64,
+    #[serde(default = "default_wid_mm")]
+    width_mm: f64,
+    #[serde(default = "default_depth_mm")]
+    depth_mm: f64,
+    #[serde(default = "default_nx")]
+    nx: usize,
+    #[serde(default = "default_ny")]
+    ny: usize,
+}
+
+impl Default for ChannelSpecJson {
+    fn default() -> Self {
+        ChannelSpecJson { length_mm: 30.0, width_mm: 2.0, depth_mm: 2.0, nx: 300, ny: 1 }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GelSpecJson {
+    #[serde(default = "default_gel_kind")]
+    kind: String,
+    #[serde(default = "default_gel_pct")]
+    percent: f64,
+    #[serde(default = "default_crosslinker")]
+    crosslinker_percent: f64,
+}
+
+impl Default for GelSpecJson {
+    fn default() -> Self {
+        GelSpecJson { kind: "page".into(), percent: 6.0, crosslinker_percent: 2.6 }
+    }
+}
+
+impl GelSpecJson {
+    fn to_gel_kind(&self) -> Result<GelKind, Box<dyn std::error::Error>> {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "page" => Ok(GelKind::Page { total_percent: self.percent, crosslinker_percent: self.crosslinker_percent }),
+            "agarose" => Ok(GelKind::Agarose { concentration_percent: self.percent }),
+            "free_solution" | "free" => Ok(GelKind::FreeSolution),
+            other => Err(format!("unknown gel kind `{other}` (expected page, agarose, or free_solution)").into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LadderBandJson {
+    bp: f64,
+    #[serde(default = "default_amp")]
+    amplitude: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct IonSpecJson {
+    /// Built-in ion name ("Tris", "BisTris", "Cl", "Glycinate", "MOPS", "Borate", "Acetate",
+    /// "HEPES", "EDTA", "Na", "K", "SDS", "BPB", "XC"). Omit when specifying a custom ion.
+    #[serde(default)]
+    preset: Option<String>,
+    /// Custom ion name (used when `preset` is None).
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    valence: Option<f64>,
+    #[serde(default)]
+    mobility: Option<f64>,
+    #[serde(default)]
+    acid_base: Option<String>,
+    #[serde(default)]
+    pka: Option<f64>,
+    /// `"uniform"`, `"interface"`, or `"plug"`.
+    mode: String,
+    #[serde(default)]
+    cathode_mm: f64,
+    #[serde(default)]
+    gel_mm: f64,
+    #[serde(default)]
+    plug_mm: Option<f64>,
+    #[serde(default = "default_step_x_mm")]
+    step_x_mm: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CaseSpecJson {
+    id: String,
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    discontinuous: bool,
+    voltage_v: f64,
+    end_time_s: f64,
+    dt_s: f64,
+    frames: usize,
+    #[serde(default = "default_theta")]
+    theta: f64,
+    #[serde(default = "default_surface_film")]
+    surface_film: f64,
+    well_x_mm: f64,
+    well_width_mm: f64,
+    #[serde(default = "default_plug_shape")]
+    plug_shape: String,
+    ions: Vec<IonSpecJson>,
+}
+
+fn parse_ion_preset(name: &str) -> Result<IonPreset, Box<dyn std::error::Error>> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "tris" => Ok(IonPreset::Tris),
+        "bistris" | "bis-tris" | "bis_tris" => Ok(IonPreset::BisTris),
+        "borate" => Ok(IonPreset::Borate),
+        "acetate" | "ac" => Ok(IonPreset::Acetate),
+        "glycinate" | "glycine" | "gly" => Ok(IonPreset::Glycinate),
+        "cl" | "chloride" => Ok(IonPreset::Chloride),
+        "na" | "sodium" => Ok(IonPreset::Sodium),
+        "k" | "potassium" => Ok(IonPreset::Potassium),
+        "sds" => Ok(IonPreset::Sds),
+        "edta" => Ok(IonPreset::Edta),
+        "hepes" => Ok(IonPreset::Hepes),
+        "mops" => Ok(IonPreset::Mops),
+        "bpb" | "bromophenol_blue" => Ok(IonPreset::BromophenolBlue),
+        "xc" | "xylene_cyanol" => Ok(IonPreset::XyleneCyanol),
+        other => Err(format!("unknown ion preset `{other}`").into()),
+    }
+}
+
+fn build_channel_from_json(ch: &ChannelSpecJson, gel: GelKind) -> Result<Model, Box<dyn std::error::Error>> {
+    let mut m = Model::default();
+    let len_m = from_mm(ch.length_mm);
+    let wid_m = from_mm(ch.width_mm);
+    let dep_m = from_mm(ch.depth_mm);
+    let (nx, ny) = (ch.nx.max(2), ch.ny.max(1));
+    let nid = |i: usize, j: usize| (j * (nx + 1) + i + 1) as u32;
+    let mut cathode_nodes = Vec::new();
+    let mut anode_nodes = Vec::new();
+    for j in 0..=ny {
+        let y = wid_m * (j as f64 / ny as f64);
+        for i in 0..=nx {
+            let x = len_m * (i as f64 / nx as f64);
+            let l = nid(i, j);
+            m.set_node(l, [x, y, 0.0])?;
+            if i == 0 {
+                cathode_nodes.push(l);
+            }
+            if i == nx {
+                anode_nodes.push(l);
+            }
+        }
+    }
+    let mut elems = Vec::with_capacity(nx * ny);
+    let mut anode_edges = Vec::with_capacity(ny);
+    let mut eid = 0u32;
+    for j in 0..ny {
+        for i in 0..nx {
+            eid += 1;
+            m.set_element(eid, ElementKind::Quad4, vec![nid(i, j), nid(i + 1, j), nid(i + 1, j + 1), nid(i, j + 1)])?;
+            elems.push(eid);
+            if i + 1 == nx {
+                anode_edges.push(ElementEdge { element: eid, edge: 2 });
+            }
+        }
+    }
+    m.add_set("gel", Set { elements: elems, ..Set::default() })?;
+    m.add_set("cathode", Set { nodes: cathode_nodes, ..Set::default() })?;
+    m.add_set("anode", Set { nodes: anode_nodes, edges: anode_edges, ..Set::default() })?;
+    let mat = gel_material(gel, BufferPreset::Tg1x)?;
+    m.add_material("GelMat", mat)?;
+    m.add_section(
+        "GelSec",
+        Section {
+            set: "gel".into(),
+            material: "GelMat".into(),
+            kind: SectionKind::PlaneStress { thickness: dep_m },
+            formulation: Default::default(),
+            reference_point: None,
+        },
+    )?;
+    Ok(m)
+}
+
+fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, ElectrophoresisResult), Box<dyn std::error::Error>> {
+    let gel = spec.gel.to_gel_kind()?;
+    let t = REFERENCE_TEMPERATURE;
+    let mut m = build_channel_from_json(&spec.channel, gel)?;
+    let len_m = from_mm(spec.channel.length_mm);
+    let wid_m = from_mm(spec.channel.width_mm);
+
+    let mut bcs = BTreeSet::new();
+    m.add_boundary_condition("cathode_0V", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 })?;
+    m.add_boundary_condition("anode_V", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: case.voltage_v })?;
+    m.add_boundary_condition("anode_out", BoundaryCondition::SpeciesOutflow { target: Target::Set("anode".into()), species: None })?;
+    bcs.insert("cathode_0V".into());
+    bcs.insert("anode_V".into());
+    bcs.insert("anode_out".into());
+
+    let well_x = from_mm(case.well_x_mm);
+    let well_w = from_mm(case.well_width_mm);
+    let x0 = (well_x - 0.5 * well_w).max(0.0);
+    let x1 = (well_x + 0.5 * well_w).min(len_m);
+    let interface_w = 0.00015;
+    let mut species = Vec::new();
+    for ion in &case.ions {
+        let initial = match ion.mode.trim().to_ascii_lowercase().as_str() {
+            "uniform" => InitialConcentration::Uniform { value: ion.gel_mm },
+            "interface" => {
+                if (ion.cathode_mm - ion.gel_mm).abs() > 1e-9 {
+                    InitialConcentration::Interface {
+                        axis: 0,
+                        position: from_mm(ion.step_x_mm),
+                        width: interface_w,
+                        left: ion.cathode_mm,
+                        right: ion.gel_mm,
+                    }
+                } else {
+                    InitialConcentration::Uniform { value: ion.gel_mm }
+                }
+            }
+            "plug" => {
+                let pv = ion.plug_mm.unwrap_or(ion.gel_mm);
+                if (pv - ion.gel_mm).abs() > 1e-9 {
+                    InitialConcentration::Box { min: [x0, -0.001, -0.001], max: [x1, wid_m + 0.001, 0.001], value: pv, background: ion.gel_mm }
+                } else {
+                    InitialConcentration::Uniform { value: ion.gel_mm }
+                }
+            }
+            other => return Err(format!("unknown ion mode `{other}` (expected uniform, interface, or plug)").into()),
+        };
+        let sp = if let Some(ref pname) = ion.preset {
+            parse_ion_preset(pname)?.species(gel, initial, t)
+        } else {
+            let name = ion.name.clone().ok_or("custom ion requires `name`")?;
+            let z = ion.valence.ok_or("custom ion requires `valence`")?;
+            let mu_free = ion.mobility.ok_or("custom ion requires `mobility` (m^2/(V*s))")?;
+            let ab = match ion.acid_base.as_deref().unwrap_or("strong").to_ascii_lowercase().as_str() {
+                "strong" => AcidBase::Strong,
+                "weak_acid" => AcidBase::WeakAcid { pka: ion.pka.ok_or("weak_acid ion requires `pka`")? },
+                "weak_base" => AcidBase::WeakBase { pka: ion.pka.ok_or("weak_base ion requires `pka`")? },
+                other => return Err(format!("unknown acid_base `{other}`").into()),
+            };
+            let mu = mu_free * gel.conductivity_factor();
+            let d = (mu.abs() * GAS_CONSTANT * t / (z.abs().max(1.0) * FARADAY)).max(1.0e-12);
+            Species { name, valence: z, diffusivity: d, mobility: MobilityLaw::Constant { mobility: mu }, initial, acid_base: ab }
+        };
+        let (c_val, a_val) = if ion.mode.eq_ignore_ascii_case("interface") { (ion.cathode_mm, ion.gel_mm) } else { (ion.gel_mm, ion.gel_mm) };
+        let cname = format!("{}_cathode", sp.name);
+        let aname = format!("{}_anode", sp.name);
+        m.add_boundary_condition(
+            &cname,
+            BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: sp.name.clone(), value: c_val },
+        )?;
+        m.add_boundary_condition(
+            &aname,
+            BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: sp.name.clone(), value: a_val },
+        )?;
+        bcs.insert(cname);
+        bcs.insert(aname);
+        species.push(sp);
+    }
+
+    let bands: Vec<(f64, f64)> = match &spec.ladder {
+        Some(list) => list.iter().map(|b| (b.bp, b.amplitude)).collect(),
+        None => LADDER_100BP.to_vec(),
+    };
+    let use_box = case.plug_shape.eq_ignore_ascii_case("box");
+    let sigma = well_w * FWHM_TO_SIGMA;
+    for (bp, rel_amp) in bands {
+        let (mobility, diffusivity) = match gel {
+            GelKind::Page { total_percent, .. } | GelKind::SdsPage { total_percent, .. } => {
+                (MobilityLaw::DnaPage { base_pairs: bp, total_percent, mu0: DNA_FREE_MOBILITY }, dna_page_diffusivity(bp, total_percent, t))
+            }
+            GelKind::Agarose { concentration_percent } => (
+                MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: concentration_percent, mu0: DNA_FREE_MOBILITY },
+                dna_agarose_diffusivity(bp, concentration_percent, t),
+            ),
+            GelKind::FreeSolution => (MobilityLaw::Constant { mobility: DNA_FREE_MOBILITY }, dna_agarose_diffusivity(bp, 0.2, t)),
+        };
+        let initial = if use_box {
+            InitialConcentration::Box { min: [x0, -0.001, -0.001], max: [x1, wid_m + 0.001, 0.001], value: 0.0005 * rel_amp, background: 0.0 }
+        } else {
+            InitialConcentration::Gaussian {
+                center: [well_x, 0.5 * wid_m, 0.0],
+                sigma: [sigma, 0.0, 0.0],
+                amplitude: 0.0005 * rel_amp,
+                background: 0.0,
+            }
+        };
+        species.push(Species { name: format!("dna_{}bp", bp as u32), valence: -1.0, diffusivity, mobility, initial, acid_base: AcidBase::Strong });
+    }
+
+    let thermal_coupling = if case.surface_film > 0.0 {
+        Some(ThermalCoupling { transient_heat: false, surface_film: case.surface_film, surface_sink: t, ..ThermalCoupling::default() })
+    } else {
+        None
+    };
+    let ep = Electrophoresis {
+        species,
+        transient: Some(ElectrophoresisTransient { end_time: case.end_time_s, increment: case.dt_s, theta: case.theta, frames: case.frames as u32 }),
+        electroosmotic: false,
+        joule_heating: true,
+        temperature: t,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 6, tolerance: 1e-3, relaxation: 0.6 },
+        thermal_coupling,
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("ElectrophoresisRun", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bcs;
+    m.add_step(step, None)?;
+
+    let res = solve_electrophoresis(&m, Some("ElectrophoresisRun"), &Limits::default())?;
+    Ok((m, res))
+}
+
+fn current_git_sha() -> String {
+    Command::new("git")
+        .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map_or_else(|| "unknown".into(), |s| s.trim().to_string())
+}
+
+fn copy_key_frames(compare_dir: &Path, key_dir: &Path, count: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut pngs: Vec<PathBuf> = fs::read_dir(compare_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+        .collect();
+    pngs.sort();
+    if pngs.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(key_dir)?;
+    let n = pngs.len();
+    let picks: Vec<usize> = if count == 1 || n == 1 { vec![n - 1] } else { (0..count).map(|k| (k * (n - 1)) / (count - 1)).collect() };
+    for idx in picks {
+        if let Some(src) = pngs.get(idx)
+            && let Some(fname) = src.file_name()
+        {
+            fs::copy(src, key_dir.join(fname))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_json_study(spec_path: &Path, out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(spec_path)?;
+    let spec: StudySpecFile = serde_json::from_str(&raw)?;
+    let runs_dir = out_dir.join("runs");
+    fs::create_dir_all(&runs_dir)?;
+
+    let t_total = Instant::now();
+    let solved: Vec<Result<(Model, ElectrophoresisResult, f64), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = spec
+            .cases
+            .iter()
+            .map(|case| {
+                s.spawn(|| {
+                    let t0 = Instant::now();
+                    let (m, r) = solve_json_case(&spec, case).map_err(|e| e.to_string())?;
+                    Ok((m, r, t0.elapsed().as_secs_f64()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("worker thread panicked".into()))).collect()
+    });
+
+    let mut lanes = Vec::with_capacity(spec.cases.len());
+    for (case, item) in spec.cases.iter().zip(solved) {
+        let (model, result, elapsed) = item?;
+        let fc_path = runs_dir.join(format!("{}.fieldcraft", case.id));
+        save_fieldcraft(&fc_path, &model, &result)?;
+        println!(
+            "{:<18} ({:.1}s, {} Picard): saved {} ({:.1} MB)",
+            case.title,
+            elapsed,
+            result.picard_iterations,
+            fc_path.display(),
+            fs::metadata(&fc_path)?.len() as f64 / (1024.0 * 1024.0)
+        );
+        lanes.push(LaneData { title: case.title.clone(), subtitle: case.subtitle.clone(), discontinuous: case.discontinuous, model, result });
+    }
+    let wall_s = t_total.elapsed().as_secs_f64();
+    println!("All {} cases solved and saved in {:.1} s wall-clock.", lanes.len(), wall_s);
+
+    write_metrics_csv(&out_dir.join("metrics.csv"), &lanes)?;
+    let compare_dir = out_dir.join("compare");
+    render_comparison_sequence(&spec.title.to_ascii_uppercase(), &lanes, spec.equal_volt_hours, &compare_dir)?;
+    copy_key_frames(&compare_dir, &out_dir.join("key_frames"), spec.key_frame_count)?;
+
+    if spec.plot_all_components {
+        for (case, lane) in spec.cases.iter().zip(&lanes) {
+            if case.discontinuous || case.ions.iter().any(|i| i.mode.eq_ignore_ascii_case("plug")) {
+                let cdir = out_dir.join(format!("components-{}", case.id));
+                render_all_components_sequence(&case.title, &lane.model, &lane.result, &cdir)?;
+            }
+        }
+    }
+
+    let prov = serde_json::json!({
+        "fieldcraft_git_sha": current_git_sha(),
+        "spec_source": spec_path.display().to_string(),
+        "wall_clock_seconds": wall_s,
+        "cases": spec.cases.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+    });
+    fs::write(out_dir.join("provenance.json"), serde_json::to_string_pretty(&prov)?)?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1630,6 +2122,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     match cmd {
+        "run-spec" => {
+            let spec_path = args.get(1).map(PathBuf::from).ok_or("usage: ep_study run-spec <spec.json> [out_dir]")?;
+            let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| spec_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+            run_json_study(&spec_path, &out)?;
+        }
         "buffers" => {
             let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/study-buffers"));
             run_study(&buffer_specs(), "2D BUFFER SYSTEM COMPARISON - 100BP LADDER (2X30X2MM, 6% PAGE, 60V, 0.2MM PLUG)", false, &out, true)?;
@@ -1663,7 +2160,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "replot-compare" => {
             let dir = args.get(1).map(PathBuf::from).ok_or("usage: ep_study replot-compare <study_dir> [out_dir]")?;
             let out = args.get(2).map(PathBuf::from).unwrap_or_else(|| dir.join("compare"));
-            let mut fc_files: Vec<PathBuf> = fs::read_dir(&dir)?
+            let scan_dir = if dir.join("runs").is_dir() { dir.join("runs") } else { dir.clone() };
+            let mut fc_files: Vec<PathBuf> = fs::read_dir(&scan_dir)?
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("fieldcraft"))
                 .collect();
@@ -1672,13 +2170,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             for p in fc_files {
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("lane").to_ascii_uppercase();
                 let (model, result) = load_fieldcraft(&p)?;
-                let disc = result.species.iter().any(|s| s.name == "Cl");
+                let disc = result.species.iter().any(|s| matches!(s.name.as_str(), "Cl" | "EDTA" | "Acetate"));
                 lanes.push(LaneData { title: stem, subtitle: String::new(), discontinuous: disc, model, result });
             }
             render_comparison_sequence("SAVED .FIELDCRAFT COMPARISON (REPLOTTED WITHOUT RE-SOLVING)", &lanes, false, &out)?;
         }
         _ => {
             eprintln!("Usage:");
+            eprintln!("  ep_study run-spec <spec.json> [out_dir]");
             eprintln!("  ep_study buffers [out_dir]");
             eprintln!("  ep_study loading-buffers [out_dir]");
             eprintln!("  ep_study tg-depths [out_dir]");
