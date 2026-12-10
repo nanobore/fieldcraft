@@ -201,13 +201,14 @@ Run `model.electrophoresis.buffers` to inspect all built-in presets:
     seeded to 0.5 mm along the electrophoresis axis (120 × 4 × 2 = 960 hex8), discontinuous
     weak-buffer Tris–HCl (LE) / Tris–Glycine (TE) at 120 V stacking three initially diffuse dsDNA
     bands (100, 500, 1500 bp) onto the moving pH and conductivity boundary.
-  - `dna-bend-2d`: four side-by-side 2D finite-depth (2 mm) 90° 1% agarose / 1× TAE bends with
-    2 mm outer bend radius and channel widths 0.5, 1.0, 1.5, and 2.0 mm (50 µm `quad4` mesh,
-    19,348 elements), injecting sharp ~0.18 mm 100 bp and 1000 bp DNA bands from the top cathode
-    to compare racetrack skew and cross-section electropherogram broadening across channel widths.
-  - `dna-bend-pinch-2d`: four 2 mm wide, 2 mm out-of-plane depth 90° bends (2 mm outer radius)
-    with linear inner-wall ramps pinching the bend width to 2.0 (unpinched), 1.5, 1.0, and 0.5 mm,
-    showing how tapering the inner corner compensates racetrack dispersion and restores resolution.
+  - `dna-bend-2d`: four side-by-side 2D finite-depth (2 mm) concentric 90° 1% agarose / 1× TAE
+    bends (2 mm centerline radius, constant channel widths 0.5, 1.0, 1.5, and 2.0 mm with matching
+    concentric inner/outer radii, 50 µm `quad4` mesh), injecting sharp ~0.18 mm 100 bp and 1000 bp
+    DNA bands from the top cathode to compare racetrack skew and electropherogram broadening.
+  - `dna-bend-pinch-2d`: four 2 mm wide, 2 mm out-of-plane depth concentric 90° bends (3 mm outer
+    radius, smooth 1 mm baseline inner radius) with linear inner-wall ramps pinching the bend width
+    to 2.0 (unpinched), 1.5, 1.0, and 0.5 mm, showing how tapering the inner corner compensates
+    racetrack dispersion and restores baseline separation.
 
 ## Commands
 
