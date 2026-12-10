@@ -1,7 +1,8 @@
 //! Side-by-side 2D comparison of 5 continuous and discontinuous electrophoresis buffer systems
 //! separating a 12-band 100 bp dsDNA ladder (100–1517 bp; 500 & 1000 bp at 2.2x reference intensity)
-//! in a straight 2 mm × 20 mm 6% native PAGE channel (`2 mm` out-of-plane depth, 40 V = 20 V/cm,
-//! 0.20 mm FWHM initial sample plug loaded at x = 1.5 mm just ahead of the 2.0 mm gel boundary).
+//! in a straight 2 mm × 30 mm 6% native PAGE channel (`2 mm` out-of-plane depth, 60 V = 20 V/cm,
+//! 0.20 mm FWHM initial sample plug loaded at x = 1.5 mm just ahead of the 2.0 mm gel boundary,
+//! simulated through 7500 s / 125 min until even the slowest 1517 bp fragment elutes off 30 mm).
 //!
 //! Buffer systems compared (all solved with full Tier 2b weak-acid/weak-base Nernst–Planck
 //! `CouplingMode::BufferEquilibrium` + 2.5D plate-cooled Joule heating `ThermalCoupling`):
@@ -29,16 +30,16 @@ use fieldcraft_model::{
 };
 use fieldcraft_solver::{ElectrophoresisResult, Limits, solve_electrophoresis};
 
-const CHANNEL_LEN_M: f64 = 0.020; // 20 mm
+const CHANNEL_LEN_M: f64 = 0.030; // 30 mm
 const CHANNEL_WID_M: f64 = 0.002; // 2 mm
 const DEPTH_M: f64 = 0.002; // 2 mm out-of-plane
-const NX: usize = 400; // 50 µm axial element length (resolves 0.20 mm plug & stacked bands cleanly)
+const NX: usize = 300; // 100 µm axial element length across 30 mm
 const NY: usize = 1;
 const PAGE_PERCENT: f64 = 6.0;
-const VOLTAGE_V: f64 = 40.0; // 20 V/cm (standard 200 V / 10 cm mini-gel field)
-const END_TIME_S: f64 = 500.0;
-const DT_S: f64 = 4.0;
-const FRAMES: usize = 26; // t = 0, 20, 40, ..., 500 s
+const VOLTAGE_V: f64 = 60.0; // 20 V/cm (standard 200 V / 10 cm mini-gel field)
+const END_TIME_S: f64 = 8400.0; // 140 min (runs even 1517 bp 100% off all 5 gels)
+const DT_S: f64 = 6.0; // 1400 steps (keeps Acetate Courant number ~5.1 so 1x TAE stays flat)
+const FRAMES: usize = 71; // t = 0, 120, 240, ..., 8400 s (exactly 2.0 min/frame)
 const WELL_X_M: f64 = 0.0015; // 1.5 mm sample plug inside running-buffer loading zone
 const WELL_SIGMA_M: f64 = 0.000085; // 0.085 mm sigma (FWHM = 0.20 mm narrow injection)
 const GEL_START_X_M: f64 = 0.0020; // 2.0 mm running-buffer -> resolving-gel interface
@@ -192,8 +193,8 @@ fn run_buffer_case(case: &BufferCase) -> Result<ElectrophoresisResult, Box<dyn s
         joule_heating: true,
         temperature: t,
         coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
-        nonlinear: ElectrophoresisNonlinear { max_iterations: 12, tolerance: 5e-4, relaxation: 0.55 },
-        thermal_coupling: Some(ThermalCoupling { transient_heat: false, surface_film: 800.0, surface_sink: t, ..ThermalCoupling::default() }),
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 6, tolerance: 1e-3, relaxation: 0.6 },
+        thermal_coupling: Some(ThermalCoupling { transient_heat: false, surface_film: 2000.0, surface_sink: t, ..ThermalCoupling::default() }),
         detectors: Vec::new(),
     };
     let mut step = Step::new("BufferRun", Procedure::Electrophoresis(ep));
@@ -530,25 +531,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     ];
 
-    let mut results = Vec::with_capacity(cases.len());
     let t_total = Instant::now();
-    for case in &cases {
-        let t0 = Instant::now();
-        let r = run_buffer_case(case)?;
-        let elapsed = t0.elapsed().as_secs_f64();
+    // Solve all 5 buffer systems concurrently across CPU threads (deterministic per-case results).
+    let solved: Vec<Result<(ElectrophoresisResult, f64), String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|case| {
+                s.spawn(move || {
+                    let t0 = Instant::now();
+                    let r = run_buffer_case(case).map_err(|e| e.to_string())?;
+                    Ok((r, t0.elapsed().as_secs_f64()))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("worker thread panicked".into()))).collect()
+    });
+    let mut results = Vec::with_capacity(cases.len());
+    for (case, item) in cases.iter().zip(solved) {
+        let (r, elapsed) = item?;
         let n_ions = case.ions.len();
-        let dna_100 = r.species.get(n_ions);
         let dna_500 = r.species.get(n_ions + 4);
         let dna_1000 = r.species.get(n_ions + 9);
-        let (c100, s100, g100) = dna_100.map_or((0.0, 0.0, 0.0), |sp| {
-            (sp.centroid_history.last().map_or(0.0, |c| to_mm(c[0])), sp.spread_history.last().map_or(0.0, |s| to_mm(s[0])), sp.enrichment_factor)
-        });
-        let (c500, s500, g500) = dna_500.map_or((0.0, 0.0, 0.0), |sp| {
-            (sp.centroid_history.last().map_or(0.0, |c| to_mm(c[0])), sp.spread_history.last().map_or(0.0, |s| to_mm(s[0])), sp.enrichment_factor)
-        });
-        let (c1000, s1000, g1000) = dna_1000.map_or((0.0, 0.0, 0.0), |sp| {
-            (sp.centroid_history.last().map_or(0.0, |c| to_mm(c[0])), sp.spread_history.last().map_or(0.0, |s| to_mm(s[0])), sp.enrichment_factor)
-        });
+        let dna_1517 = r.species.get(n_ions + 11);
+        let band_info = |sp: Option<&fieldcraft_solver::SpeciesResult>| -> (f64, f64) {
+            sp.map_or((0.0, 0.0), |s| {
+                let x_mm = s.centroid_history.last().map_or(0.0, |c| to_mm(c[0]));
+                let rem = s.mass_history.last().copied().unwrap_or(0.0);
+                let init = s.mass_history.first().copied().unwrap_or(1.0).max(1e-30);
+                (x_mm, (1.0 - rem / init).clamp(0.0, 1.0) * 100.0)
+            })
+        };
+        let (c500, e500) = band_info(dna_500);
+        let (c1000, e1000) = band_info(dna_1000);
+        let (c1517, e1517) = band_info(dna_1517);
         let ph_last = r.ph_frames.last().map_or((7.0, 7.0), |pf| {
             let lo = pf.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = pf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -556,61 +571,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         let dt_k = r.max_temperature_rise;
         println!(
-            "{:<18} ({:.2}s, {} Picard): pH [{:.2}..{:.2}] ΔT={:+.1}K | 100bp x={:.1}mm σ={:.2}mm ({:.2}x) | 500bp x={:.1}mm σ={:.2}mm ({:.2}x) | 1000bp x={:.1}mm σ={:.2}mm ({:.2}x) | min R_s={:.2}",
-            case.short_title,
-            elapsed,
-            r.picard_iterations,
-            ph_last.0,
-            ph_last.1,
-            dt_k,
-            c100,
-            s100,
-            g100,
-            c500,
-            s500,
-            g500,
-            c1000,
-            s1000,
-            g1000,
-            r.min_resolution.unwrap_or(0.0)
+            "{:<18} ({:.2}s, {} Picard): pH [{:.2}..{:.2}] ΔT={:+.1}K | 500bp x={:.1}mm ({:.0}% eluted) | 1000bp x={:.1}mm ({:.0}% eluted) | 1517bp x={:.1}mm ({:.0}% eluted)",
+            case.short_title, elapsed, r.picard_iterations, ph_last.0, ph_last.1, dt_k, c500, e500, c1000, e1000, c1517, e1517
         );
         results.push(r);
     }
-    println!("All 5 buffer systems solved in {:.2} s total.", t_total.elapsed().as_secs_f64());
+    println!("All 5 buffer systems solved in {:.2} s wall-clock total (parallel).", t_total.elapsed().as_secs_f64());
 
-    // Reference color scale: calibrated to 4.5x a single 1x ladder band (0.0005 * 4.5 = 0.00225)
-    // so separated 1x bands glow crisp teal/cyan, 2.2x reference bands (500/1000 bp) glow bright
-    // cyan-yellow, and compressed/stacked discontinuous peaks blaze bright yellow-white!
-    let color_cap = 0.0024_f64;
+    // Reference color scale: calibrated to 2.8x a single 1x ladder band (0.0005 * 2.8 = 0.0014)
+    // so separated late-time bands stay vividly visible while stacked fronts blaze white-gold.
+    let color_cap = 0.0014_f64;
 
     let (img_w, img_h) = (1500usize, 860usize);
     let gel_top = 115i32;
-    let gel_h = 620i32; // 20 mm -> 31 px/mm!
+    let gel_h = 620i32; // 30 mm -> ~20.7 px/mm
     let lane_w = 88i32; // 2 mm channel drawn clearly at 88 px wide
     let plot_w = 132i32; // companion axial trace (DNA profile + E-field) beside each lane
     let col_stride = 274i32;
     let x_start = 88i32;
+    let len_mm = to_mm(CHANNEL_LEN_M);
 
     let n_frames = results.first().map_or(0, |r| r.times.len());
     for fi in 0..n_frames {
         let time_s = results.first().and_then(|r| r.times.get(fi)).copied().unwrap_or(0.0);
+        let time_min = time_s / 60.0;
         let mut c = Canvas::new(img_w, img_h, [15, 19, 28]);
 
         // Title bar + timestamp.
-        c.text(28, 18, 2, "2D BUFFER SYSTEM COMPARISON - 100BP LADDER (2X20MM, 6% PAGE, 40V, 0.2MM PLUG)", [235, 240, 248]);
+        c.text(28, 18, 2, "2D BUFFER SYSTEM COMPARISON - 100BP LADDER (2X30MM, 6% PAGE, 60V, 0.2MM PLUG)", [235, 240, 248]);
         c.text(
             28,
             42,
             2,
-            &format!("TIME: T = {time_s:5.1} S / {END_TIME_S:.0} S   (FRAME {fi:02} OF {})", n_frames.saturating_sub(1)),
+            &format!("TIME: {time_s:6.0} S ({time_min:5.1} MIN) / {END_TIME_S:.0} S  (FRAME {fi:02}/{})", n_frames.saturating_sub(1)),
             [92, 214, 203],
         );
         c.text(840, 42, 1, "TRACE RIGHT OF EACH LANE: CYAN = DNA FLUORESCENCE, AMBER = LOCAL E-FIELD (0-120V/CM)", [165, 178, 196]);
 
-        // Millimeter ruler along the left edge (0 mm cathode at top -> 20 mm anode at bottom).
+        // Millimeter ruler along the left edge (0 mm cathode at top -> 30 mm anode at bottom).
         c.text(14, gel_top - 16, 1, "MM (-)", [165, 178, 196]);
-        for mm in (0..=20).step_by(2) {
-            let y = gel_top + (mm as f64 / 20.0 * gel_h as f64).round() as i32;
+        for mm in (0..=30).step_by(2) {
+            let y = gel_top + (mm as f64 / len_mm * gel_h as f64).round() as i32;
             c.line(62, y, 74, y, [120, 132, 150]);
             c.text(24, y - 4, 1, &format!("{mm:2}"), [180, 192, 208]);
         }
@@ -623,7 +624,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.text_centered(x0 + (lane_w + plot_w) / 2, 72, 2, case.short_title, header_col);
             c.text_centered(x0 + (lane_w + plot_w) / 2, 92, 1, case.subtitle, [175, 186, 200]);
 
-            // Draw the 2 mm × 20 mm 2D gel lane (vertical top-to-bottom).
+            // Draw the 2 mm × 30 mm 2D gel lane (vertical top-to-bottom).
             for py in 0..gel_h {
                 let frac = py as f64 / (gel_h - 1).max(1) as f64;
                 let fx = frac * NX as f64;
@@ -635,10 +636,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 c.rect(x0, gel_top + py, lane_w, 1, col);
             }
             // Subtle well marker at x = 1.5 mm; dashed running-buffer -> resolving-gel boundary at x = 2.0 mm on discontinuous lanes.
-            let y_well = gel_top + (to_mm(WELL_X_M) / 20.0 * gel_h as f64).round() as i32;
+            let y_well = gel_top + (to_mm(WELL_X_M) / len_mm * gel_h as f64).round() as i32;
             c.line(x0 - 4, y_well, x0, y_well, [210, 100, 100]);
             if case.discontinuous {
-                let y_sr = gel_top + (to_mm(GEL_START_X_M) / 20.0 * gel_h as f64).round() as i32;
+                let y_sr = gel_top + (to_mm(GEL_START_X_M) / len_mm * gel_h as f64).round() as i32;
                 let mut dx = 0;
                 while dx < lane_w {
                     c.line(x0 + dx, y_sr, (x0 + dx + 4).min(x0 + lane_w), y_sr, [150, 128, 70]);
@@ -668,17 +669,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 prev_dna = Some((dx, y));
             }
 
-            // Live band labels (100, 200, 300, 500*, 1000*, 1517 bp) on the trace side once bands have separated.
-            if fi >= 6 {
+            // Live band labels (100, 200, 300, 500*, 1000*, 1517 bp) for bands still inside the 30 mm gel.
+            if fi >= 1 {
                 let label_bands: [(usize, &str); 6] = [(0, "100"), (1, "200"), (2, "300"), (4, "500*"), (9, "1000*"), (11, "1517")];
                 let mut last_ly = -1000i32;
                 for &(bi, tag) in label_bands.iter().rev() {
                     if let Some(sp) = res.species.get(case.ions.len() + bi)
                         && let Some(cent) = sp.centroid_history.get(fi)
                     {
+                        let m0 = sp.mass_history.first().copied().unwrap_or(1.0).max(1e-30);
+                        let mf = sp.mass_history.get(fi).copied().unwrap_or(0.0);
                         let x_mm = to_mm(cent[0]);
-                        if (0.5..=19.6).contains(&x_mm) {
-                            let y = gel_top + (x_mm / 20.0 * (gel_h - 1) as f64).round() as i32;
+                        if mf / m0 > 0.08 && (0.5..=(len_mm - 0.5)).contains(&x_mm) {
+                            let y = gel_top + (x_mm / len_mm * (gel_h - 1) as f64).round() as i32;
                             if y - last_ly >= 10 {
                                 c.text(px0 + plot_w - 32, y - 3, 1, tag, [160, 175, 195]);
                                 last_ly = y;
@@ -723,7 +726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.rect(cb_x + 92 + i, cb_y, 1, 12, col);
         }
         c.rect_outline(cb_x + 92, cb_y, 160, 12, [90, 102, 120]);
-        c.text(cb_x + 262, cb_y + 2, 1, "0 -> 4.8X SINGLE BAND | RED: 0.2MM PLUG (1.5MM) | DASHED: GEL START (2MM) | 100-1517BP", [165, 178, 196]);
+        c.text(cb_x + 262, cb_y + 2, 1, "0 -> 2.8X SINGLE BAND | RED: 0.2MM PLUG (1.5MM) | DASHED: GEL START (2MM) | 100-1517BP", [165, 178, 196]);
 
         let file = out_dir.join(format!("frame_{fi:05}.png"));
         c.write_png(&file)?;
