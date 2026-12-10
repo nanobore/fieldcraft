@@ -1382,3 +1382,105 @@ fn planar_25d_top_bottom_cooling_matches_analytical_temperature_rise() {
     let dt_exact = (sigma * e_field * e_field) * depth / h_tb;
     assert!((res.max_temperature_rise - dt_exact).abs() < 1e-6, "ΔT = {} vs exact = {}", res.max_temperature_rise, dt_exact);
 }
+
+#[test]
+fn weak_buffer_conductivity_is_linear_in_alpha_and_reproduces_jovin_laemmli_ph() {
+    use fieldcraft_model::{FARADAY, H_PLUS_MOBILITY, OH_MINUS_MOBILITY, solve_local_ph, water_ions};
+
+    // 1. Exact linear-in-α conductivity check for 1x Tris-Glycine (25 mM Tris, 192 mM Glycine)
+    // in free solution (Saville & Palusinski 1986): σ = F Σ |z_i μ_i| α_i c_i (NOT α_i²).
+    let gel = GelKind::FreeSolution;
+    let t = REFERENCE_TEMPERATURE;
+    let tris = IonPreset::Tris.species(gel, InitialConcentration::Uniform { value: 25.0 }, t);
+    let gly = IonPreset::Glycinate.species(gel, InitialConcentration::Uniform { value: 192.0 }, t);
+
+    let ph_exact = solve_local_ph(&[(tris.valence, tris.acid_base, 25.0), (gly.valence, gly.acid_base, 192.0)], 8.3);
+    let a_tris = tris.acid_base.ionized_fraction(ph_exact);
+    let a_gly = gly.acid_base.ionized_fraction(ph_exact);
+    let (h, oh) = water_ions(ph_exact);
+    let sigma_exact = FARADAY
+        * (tris.mobility.evaluate(0.0).abs() * a_tris * 25.0
+            + gly.mobility.evaluate(0.0).abs() * a_gly * 192.0
+            + H_PLUS_MOBILITY * h
+            + OH_MINUS_MOBILITY.abs() * oh);
+
+    let mat = gel_material(gel, BufferPreset::Tg1x).unwrap();
+    let mut m = rect_channel_3d(0.010, 0.002, 0.002, 4, 1, 1, mat);
+    m.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 10.0 }).unwrap();
+    let ep = Electrophoresis {
+        species: vec![tris, gly],
+        transient: Some(ElectrophoresisTransient { end_time: 1.0, increment: 1.0, theta: 1.0, frames: 2 }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: t,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 10, tolerance: 1e-6, relaxation: 1.0 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("TgCond", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["c0", "a1"]);
+    m.add_step(step, None).unwrap();
+
+    let prev = preview_electrophoresis_initial(&m, Some("TgCond"), &Limits::default()).unwrap();
+    let res = solve_electrophoresis(&m, Some("TgCond"), &Limits::default()).unwrap();
+    let sig_prev = prev.conductivity_frames[0][0];
+    let sig_solve = res.conductivity_frames[0][0];
+    assert!(
+        ((sig_prev - sigma_exact) / sigma_exact).abs() < 1e-4,
+        "preview weak-buffer conductivity {sig_prev:.6} S/m != exact {sigma_exact:.6} S/m"
+    );
+    assert!(
+        ((sig_solve - sigma_exact) / sigma_exact).abs() < 1e-4,
+        "solver weak-buffer conductivity {sig_solve:.6} S/m != exact {sigma_exact:.6} S/m"
+    );
+
+    // 2. Classic Jovin (1973) / Laemmli (1970) discontinuous operating pH:
+    // 1x Tris-Glycine (25 mM Tris / 192 mM Gly, pH 8.4) entering 375 mM Tris-HCl (57.7 mM Cl-,
+    // pH 8.80) raises the Kohlrausch-adjusted Glycinate zone behind Cl- to pH ~9.3-9.5.
+    let page = GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 };
+    let mat2 = gel_material(page, BufferPreset::Tg1x).unwrap();
+    let mut m2 = rect_channel_3d(0.020, 0.002, 0.002, 80, 1, 1, mat2);
+    m2.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m2.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 40.0 }).unwrap();
+    let mut bcs = bset(&["c0", "a1"]);
+    let mut sp2 = Vec::new();
+    for (preset, left, right) in [(IonPreset::Chloride, 0.0, 57.7), (IonPreset::Glycinate, 192.0, 0.0), (IonPreset::Tris, 25.0, 375.0)] {
+        let sp = preset.species(page, InitialConcentration::Interface { axis: 0, position: 0.003, width: 0.0003, left, right }, t);
+        let cn = format!("{}_c", sp.name);
+        let an = format!("{}_a", sp.name);
+        m2.add_boundary_condition(
+            &cn,
+            BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: sp.name.clone(), value: left },
+        )
+        .unwrap();
+        m2.add_boundary_condition(
+            &an,
+            BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: sp.name.clone(), value: right },
+        )
+        .unwrap();
+        bcs.insert(cn);
+        bcs.insert(an);
+        sp2.push(sp);
+    }
+    let ep2 = Electrophoresis {
+        species: sp2,
+        transient: Some(ElectrophoresisTransient { end_time: 180.0, increment: 6.0, theta: 0.75, frames: 4 }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: t,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 12, tolerance: 1e-4, relaxation: 0.6 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step2 = Step::new("LaemmliPh", Procedure::Electrophoresis(ep2));
+    step2.boundary_conditions = bcs;
+    m2.add_step(step2, None).unwrap();
+
+    let res2 = solve_electrophoresis(&m2, Some("LaemmliPh"), &Limits::default()).unwrap();
+    let ph_end = res2.ph_frames.last().unwrap();
+    let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(ph_max > 9.20 && ph_max < 9.70, "expected Jovin/Laemmli adjusted Glycinate zone pH in (9.20, 9.70), got {ph_max:.3}");
+}

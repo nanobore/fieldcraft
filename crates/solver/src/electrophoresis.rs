@@ -1713,8 +1713,10 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
             for (s, sp) in ep.species.iter().enumerate() {
                 let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
                 let c_val = c0_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                let mu = sp.mobility.evaluate(0.0) * a;
-                sig += FARADAY * (sp.valence * a * mu).abs() * c_val;
+                // Charged subspecies has concentration α_i c_i with full valence z_i and full
+                // mobility μ_i, so σ = F Σ |z_i μ_i| α_i c_i (Saville & Palusinski 1986).
+                let mu_eff = sp.mobility.evaluate(0.0) * a;
+                sig += FARADAY * (sp.valence * mu_eff).abs() * c_val;
             }
             if buffer_eq {
                 let (h, oh) = water_ions(ph_n);
@@ -2204,87 +2206,80 @@ fn solve_electrophoresis_coupled(
     let mut nodal_e_mag = vec![0.0; n_nodes];
     let mut nodal_sigma = vec![MIN_IONIC_CONDUCTIVITY; n_nodes];
     let mut nodal_alpha: Vec<Vec<f64>> = vec![vec![1.0; n_nodes]; n_species];
-    let mut nodal_z_eff: Vec<Vec<f64>> = ep.species.iter().map(|sp| vec![sp.valence; n_nodes]).collect();
 
     // Helper: enforce local electroneutrality / acid–base pH equilibrium and update conductivity
     // (including Tier 2c Walden temperature scaling when thermal_coupling is enabled).
-    let update_chemistry = |c_all: &mut [Vec<f64>],
-                            ph: &mut [f64],
-                            e_mag: &[f64],
-                            temp: &[f64],
-                            sigma_out: &mut [f64],
-                            alpha_out: &mut [Vec<f64>],
-                            z_eff_out: &mut [Vec<f64>]| {
-        let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
-        for n in 0..n_nodes {
-            let t_n = temp.get(n).copied().unwrap_or(ep.temperature);
-            let t_sig_fac = thermal_cfg.map_or(1.0, |tc| tc.conductivity_factor(t_n));
-            if dilute_mode {
-                let sig = bg_sigma.get(n).copied().unwrap_or(MIN_IONIC_CONDUCTIVITY) * t_sig_fac;
-                if let Some(slot) = sigma_out.get_mut(n) {
-                    *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
+    let update_chemistry =
+        |c_all: &mut [Vec<f64>], ph: &mut [f64], e_mag: &[f64], temp: &[f64], sigma_out: &mut [f64], alpha_out: &mut [Vec<f64>]| {
+            let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
+            for n in 0..n_nodes {
+                let t_n = temp.get(n).copied().unwrap_or(ep.temperature);
+                let t_sig_fac = thermal_cfg.map_or(1.0, |tc| tc.conductivity_factor(t_n));
+                if dilute_mode {
+                    let sig = bg_sigma.get(n).copied().unwrap_or(MIN_IONIC_CONDUCTIVITY) * t_sig_fac;
+                    if let Some(slot) = sigma_out.get_mut(n) {
+                        *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if let Some(ci_idx) = counter_ion_idx {
-                let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
-                let mut other_charge = 0.0;
+                if let Some(ci_idx) = counter_ion_idx {
+                    let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
+                    let mut other_charge = 0.0;
+                    for (s, sp) in ep.species.iter().enumerate() {
+                        if s == ci_idx {
+                            continue;
+                        }
+                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                        other_charge += sp.valence * c_val;
+                    }
+                    let c_ci = (-other_charge / z_ci).max(0.0);
+                    if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
+                        *slot = c_ci;
+                    }
+                }
+                let ph_n = if buffer_eq {
+                    ph_buf.clear();
+                    for (s, sp) in ep.species.iter().enumerate() {
+                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                        ph_buf.push((sp.valence, sp.acid_base, c_val));
+                    }
+                    let guess = ph.get(n).copied().unwrap_or(7.0);
+                    let solved = solve_local_ph(&ph_buf, guess);
+                    if let Some(slot) = ph.get_mut(n) {
+                        *slot = solved;
+                    }
+                    solved
+                } else {
+                    7.0
+                };
+
+                let em = e_mag.get(n).copied().unwrap_or(0.0);
+                let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
                 for (s, sp) in ep.species.iter().enumerate() {
-                    if s == ci_idx {
-                        continue;
+                    let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
+                    if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
+                        *slot = a;
                     }
                     let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                    other_charge += sp.valence * c_val;
+                    let mu_eff = sp.mobility.evaluate(em) * a;
+                    // Charged subspecies has concentration α_i c_i with full ionic valence z_i and
+                    // full mobility μ_i, so conductivity is linear in α_i:
+                    // σ = F Σ |z_i μ_i| α_i c_i = F Σ |z_i μ_i^eff| c_i (Saville & Palusinski 1986;
+                    // Bercovici, Lele & Santiago 2009).
+                    sig += FARADAY * (sp.valence * mu_eff).abs() * c_val;
                 }
-                let c_ci = (-other_charge / z_ci).max(0.0);
-                if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
-                    *slot = c_ci;
+                if buffer_eq {
+                    let (h, oh) = water_ions(ph_n);
+                    sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
+                }
+                if let Some(slot) = sigma_out.get_mut(n) {
+                    *slot = (sig * t_sig_fac).max(MIN_IONIC_CONDUCTIVITY);
                 }
             }
-            let ph_n = if buffer_eq {
-                ph_buf.clear();
-                for (s, sp) in ep.species.iter().enumerate() {
-                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                    ph_buf.push((sp.valence, sp.acid_base, c_val));
-                }
-                let guess = ph.get(n).copied().unwrap_or(7.0);
-                let solved = solve_local_ph(&ph_buf, guess);
-                if let Some(slot) = ph.get_mut(n) {
-                    *slot = solved;
-                }
-                solved
-            } else {
-                7.0
-            };
-
-            let em = e_mag.get(n).copied().unwrap_or(0.0);
-            let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
-            for (s, sp) in ep.species.iter().enumerate() {
-                let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
-                let ze = sp.valence * a;
-                if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
-                    *slot = a;
-                }
-                if let Some(slot) = z_eff_out.get_mut(s).and_then(|v| v.get_mut(n)) {
-                    *slot = ze;
-                }
-                let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                let mu_eff = sp.mobility.evaluate(em) * a;
-                // z_eff and mu_eff share sign for anions and cations, so z_eff * mu_eff >= 0.
-                sig += FARADAY * (ze * mu_eff).abs() * c_val;
-            }
-            if buffer_eq {
-                let (h, oh) = water_ions(ph_n);
-                sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
-            }
-            if let Some(slot) = sigma_out.get_mut(n) {
-                *slot = (sig * t_sig_fac).max(MIN_IONIC_CONDUCTIVITY);
-            }
-        }
-    };
+        };
 
     // Helper: solve variable-conductivity electric conduction + optional diffusion current RHS.
-    let solve_phi = |sigma: &[f64], c_all: &[Vec<f64>], z_eff: &[Vec<f64>], ph: &[f64]| -> Result<(Vec<f64>, Csr<f64>, Vec<f64>, usize)> {
+    let solve_phi = |sigma: &[f64], c_all: &[Vec<f64>], alpha: &[Vec<f64>], ph: &[f64]| -> Result<(Vec<f64>, Csr<f64>, Vec<f64>, usize)> {
         let mut k = graph.zero_matrix(&mesh.layout);
         let mut f = f_curr.clone();
         let (h_nodal, oh_nodal): (Vec<f64>, Vec<f64>) =
@@ -2299,13 +2294,25 @@ fn solve_electrophoresis_coupled(
             add_block(&mut k, &mesh.layout, &el.nodes, DofSet::ELECTRIC_POTENTIAL, &ke.data)?;
 
             if diffusion_potential {
+                let en = el.nodes.len();
                 for (s, sp) in ep.species.iter().enumerate() {
                     if sp.valence == 0.0 {
                         continue;
                     }
-                    let el_z: Vec<f64> = el.nodes.iter().map(|&i| z_eff.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
-                    let el_c: Vec<f64> = el.nodes.iter().map(|&i| c_all.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
-                    let df = kernel.diffusion_current_rhs(FARADAY * sp.diffusivity, &el_z, &el_c).map_err(|err| Error::element(el.label, err))?;
+                    // Weak-electrolyte diffusive charge flux is -F z_i D_i ∇(α_i c_i),
+                    // capturing both α_i ∇c_i and c_i ∇α_i across moving pH fronts.
+                    let z_buf = [sp.valence; 20];
+                    let el_z = z_buf.get(..en).unwrap_or_default();
+                    let el_c_ion: Vec<f64> = el
+                        .nodes
+                        .iter()
+                        .map(|&i| {
+                            let a = alpha.get(s).and_then(|v| v.get(i)).copied().unwrap_or(1.0);
+                            let c = c_all.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0);
+                            a * c
+                        })
+                        .collect();
+                    let df = kernel.diffusion_current_rhs(FARADAY * sp.diffusivity, el_z, &el_c_ion).map_err(|err| Error::element(el.label, err))?;
                     for (&ni, &val) in el.nodes.iter().zip(&df) {
                         if let Some(slot) = f.get_mut(ni) {
                             *slot += val;
@@ -2313,7 +2320,6 @@ fn solve_electrophoresis_coupled(
                     }
                 }
                 if buffer_eq {
-                    let en = el.nodes.len();
                     let el_h: Vec<f64> = el.nodes.iter().map(|&i| h_nodal.get(i).copied().unwrap_or(0.0)).collect();
                     let el_oh: Vec<f64> = el.nodes.iter().map(|&i| oh_nodal.get(i).copied().unwrap_or(0.0)).collect();
                     let zp = ones_pos.get(..en).unwrap_or_default();
@@ -2418,11 +2424,11 @@ fn solve_electrophoresis_coupled(
     };
 
     // Initial coupled electric state at t = 0.
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
-    let (phi_init, _, _, _) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
+    let (phi_init, _, _, _) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
     update_nodal_e_mag(&phi_init, &mut nodal_e_mag)?;
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
-    let (mut phi_cur, mut last_k, mut last_f, mut last_factor_entries) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
+    let (mut phi_cur, mut last_k, mut last_f, mut last_factor_entries) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
 
     let gmres_opts = GmresOptions::default();
     let mut total_gmres = vec![0usize; n_species];
@@ -2510,8 +2516,8 @@ fn solve_electrophoresis_coupled(
                     *dst = upd;
                 }
             }
-            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
-            let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
+            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
+            let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
             let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
             let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
             phi_cur = phi_new;
@@ -2731,8 +2737,8 @@ fn solve_electrophoresis_coupled(
                     }
                 }
 
-                update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_z_eff);
-                let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_z_eff, &ph_cur)?;
+                update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
+                let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
                 let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
                 let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
                 phi_cur = phi_new;
