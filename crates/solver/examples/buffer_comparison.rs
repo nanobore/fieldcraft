@@ -479,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/buffer-systems"));
     fs::create_dir_all(&out_dir)?;
 
-    let cases = vec![
+    let cases = [
         BufferCase {
             short_title: "0.5X TBE",
             subtitle: "CONTINUOUS (PH 8.6)",
