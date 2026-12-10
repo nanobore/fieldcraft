@@ -1,16 +1,17 @@
 //! Side-by-side 2D comparison of 5 continuous and discontinuous electrophoresis buffer systems
 //! separating a 12-band 100 bp dsDNA ladder (100–1517 bp; 500 & 1000 bp at 2.2x reference intensity)
-//! in a straight 2 mm × 20 mm 6% native PAGE channel (`2 mm` out-of-plane depth, 70 V = 35 V/cm).
+//! in a straight 2 mm × 20 mm 6% native PAGE channel (`2 mm` out-of-plane depth, 40 V = 20 V/cm,
+//! 0.20 mm FWHM initial sample plug loaded at x = 1.5 mm just ahead of the 2.0 mm gel boundary).
 //!
 //! Buffer systems compared (all solved with full Tier 2b weak-acid/weak-base Nernst–Planck
 //! `CouplingMode::BufferEquilibrium` + 2.5D plate-cooled Joule heating `ThermalCoupling`):
 //!   1. 0.5x TBE (continuous): 44.5 mM Tris / 44.5 mM Borate (pH 8.65)
 //!   2. 1x TAE (continuous): 40 mM Tris / 20 mM Acetate (pH 8.06)
 //!   3. 1x TG (continuous): 25 mM Tris / 192 mM Glycine (pH 8.41)
-//!   4. MOPS / Bis-Tris (discontinuous): 50 mM MOPS / 28 mM Bis-Tris running buffer,
-//!      Bis-Tris/HCl pH 6.1 stacking zone (x = 0.8–4.2 mm), Bis-Tris/HCl pH 7.1 resolving gel (x > 4.2 mm)
-//!   5. 1x TG / Tris-HCl (discontinuous): 35 mM Tris / 192 mM Glycine running buffer,
-//!      Tris-HCl pH 7.9 stacking zone (x = 0.8–4.2 mm), Tris-HCl pH 9.0 resolving gel (x > 4.2 mm)
+//!   4. MOPS / Bis-Tris (discontinuous): 1x MOPS running buffer (50 mM MOPS / 50 mM Tris / 1 mM EDTA, pH ~7.6)
+//!      into Bis-Tris resolving gel (357 mM Bis-Tris / 180.5 mM HCl, pH 6.45)
+//!   5. 1x TG / Tris-HCl (discontinuous): 1x Tris-Glycine running buffer (25 mM Tris / 192 mM Glycine, pH ~8.4)
+//!      into Tris-HCl resolving gel (375 mM Tris / 57.7 mM HCl, pH 8.80)
 //!
 //! Run:
 //!   cargo run -p fieldcraft-solver --example buffer_comparison -- [out_dir]
@@ -31,16 +32,16 @@ use fieldcraft_solver::{ElectrophoresisResult, Limits, solve_electrophoresis};
 const CHANNEL_LEN_M: f64 = 0.020; // 20 mm
 const CHANNEL_WID_M: f64 = 0.002; // 2 mm
 const DEPTH_M: f64 = 0.002; // 2 mm out-of-plane
-const NX: usize = 260; // 77 µm axial element length (resolves ~0.10 mm stacked bands cleanly)
+const NX: usize = 400; // 50 µm axial element length (resolves 0.20 mm plug & stacked bands cleanly)
 const NY: usize = 1;
 const PAGE_PERCENT: f64 = 6.0;
-const VOLTAGE_V: f64 = 80.0; // 40 V/cm
-const END_TIME_S: f64 = 300.0;
-const DT_S: f64 = 2.5;
-const FRAMES: usize = 31; // t = 0, 10, 20, ..., 300 s
-const WELL_X_M: f64 = 0.0020; // 2.0 mm sample well center
-const WELL_SIGMA_M: f64 = 0.00040; // 0.40 mm sigma (FWHM ≈ 0.94 mm realistic 1 mm loading well)
-const STACK_RESOLVE_X_M: f64 = 0.0045; // 4.5 mm stacking-gel / resolving-gel boundary
+const VOLTAGE_V: f64 = 40.0; // 20 V/cm (standard 200 V / 10 cm mini-gel field)
+const END_TIME_S: f64 = 500.0;
+const DT_S: f64 = 4.0;
+const FRAMES: usize = 26; // t = 0, 20, 40, ..., 500 s
+const WELL_X_M: f64 = 0.0015; // 1.5 mm sample plug inside running-buffer loading zone
+const WELL_SIGMA_M: f64 = 0.000085; // 0.085 mm sigma (FWHM = 0.20 mm narrow injection)
+const GEL_START_X_M: f64 = 0.0020; // 2.0 mm running-buffer -> resolving-gel interface
 
 fn to_mm(meters: f64) -> f64 {
     DisplaySystem::new(Preset::MmTonneS).express(Quantity::Length, meters).unwrap_or(meters)
@@ -144,7 +145,7 @@ fn run_buffer_case(case: &BufferCase) -> Result<ElectrophoresisResult, Box<dyn s
     bcs.insert("anode_out".into());
 
     let mut species = Vec::new();
-    let interface_w = 0.00025; // 0.25 mm smooth transition
+    let interface_w = 0.00015; // 0.15 mm smooth running-buffer -> gel transition
     for ion in &case.ions {
         let initial = if case.discontinuous && (ion.cathode_mm - ion.gel_mm).abs() > 1e-9 {
             InitialConcentration::Interface { axis: 0, position: ion.step_x_m, width: interface_w, left: ion.cathode_mm, right: ion.gel_mm }
@@ -477,15 +478,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("previews/buffer-systems"));
     fs::create_dir_all(&out_dir)?;
 
-    let le_te_x = 0.0008; // 0.8 mm cathode running-buffer / stacking-gel interface
     let cases = vec![
         BufferCase {
             short_title: "0.5X TBE",
             subtitle: "CONTINUOUS (PH 8.6)",
             discontinuous: false,
             ions: vec![
-                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Borate, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: le_te_x },
+                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Borate, cathode_mm: 44.5, gel_mm: 44.5, step_x_m: GEL_START_X_M },
             ],
         },
         BufferCase {
@@ -493,8 +493,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             subtitle: "CONTINUOUS (PH 8.1)",
             discontinuous: false,
             ions: vec![
-                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 40.0, gel_mm: 40.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Acetate, cathode_mm: 20.0, gel_mm: 20.0, step_x_m: le_te_x },
+                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 40.0, gel_mm: 40.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Acetate, cathode_mm: 20.0, gel_mm: 20.0, step_x_m: GEL_START_X_M },
             ],
         },
         BufferCase {
@@ -502,28 +502,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             subtitle: "CONTINUOUS (PH 8.4)",
             discontinuous: false,
             ions: vec![
-                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 25.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 192.0, step_x_m: le_te_x },
+                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 25.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 192.0, step_x_m: GEL_START_X_M },
             ],
         },
         BufferCase {
             short_title: "MOPS / BIS-TRIS",
-            subtitle: "DISCONT (PH 5.9 -> 7.2)",
+            subtitle: "1X MOPS -> 357MM BT PH 6.45",
             discontinuous: true,
             ions: vec![
-                BufferIonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 20.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Mops, cathode_mm: 50.0, gel_mm: 0.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::BisTris, cathode_mm: 25.0, gel_mm: 120.0, step_x_m: STACK_RESOLVE_X_M },
+                BufferIonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 180.5, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Mops, cathode_mm: 50.0, gel_mm: 0.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 50.0, gel_mm: 0.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Edta, cathode_mm: 1.0, gel_mm: 0.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::BisTris, cathode_mm: 0.0, gel_mm: 357.0, step_x_m: GEL_START_X_M },
             ],
         },
         BufferCase {
             short_title: "1X TG / TRIS-HCL",
-            subtitle: "DISCONT (PH 7.9 -> 9.2)",
+            subtitle: "1X TG -> 375MM TRIS PH 8.8",
             discontinuous: true,
             ions: vec![
-                BufferIonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 20.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 0.0, step_x_m: le_te_x },
-                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 35.0, gel_mm: 300.0, step_x_m: STACK_RESOLVE_X_M },
+                BufferIonSpec { preset: IonPreset::Chloride, cathode_mm: 0.0, gel_mm: 57.7, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Glycinate, cathode_mm: 192.0, gel_mm: 0.0, step_x_m: GEL_START_X_M },
+                BufferIonSpec { preset: IonPreset::Tris, cathode_mm: 25.0, gel_mm: 375.0, step_x_m: GEL_START_X_M },
             ],
         },
     ];
@@ -595,7 +597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut c = Canvas::new(img_w, img_h, [15, 19, 28]);
 
         // Title bar + timestamp.
-        c.text(28, 18, 2, "2D BUFFER SYSTEM & STACKING COMPARISON - 100BP DNA LADDER (2X20MM, 6% PAGE, 80V)", [235, 240, 248]);
+        c.text(28, 18, 2, "2D BUFFER SYSTEM COMPARISON - 100BP LADDER (2X20MM, 6% PAGE, 40V, 0.2MM PLUG)", [235, 240, 248]);
         c.text(
             28,
             42,
@@ -603,7 +605,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &format!("TIME: T = {time_s:5.1} S / {END_TIME_S:.0} S   (FRAME {fi:02} OF {})", n_frames.saturating_sub(1)),
             [92, 214, 203],
         );
-        c.text(840, 42, 1, "TRACE RIGHT OF EACH LANE: CYAN = DNA FLUORESCENCE, AMBER = LOCAL E-FIELD (0-160V/CM)", [165, 178, 196]);
+        c.text(840, 42, 1, "TRACE RIGHT OF EACH LANE: CYAN = DNA FLUORESCENCE, AMBER = LOCAL E-FIELD (0-120V/CM)", [165, 178, 196]);
 
         // Millimeter ruler along the left edge (0 mm cathode at top -> 20 mm anode at bottom).
         c.text(14, gel_top - 16, 1, "MM (-)", [165, 178, 196]);
@@ -632,11 +634,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let col = gel_color(v / color_cap);
                 c.rect(x0, gel_top + py, lane_w, 1, col);
             }
-            // Subtle well marker at x = 2.2 mm; dashed stacking/resolving boundary at x = 5.0 mm on discontinuous lanes.
+            // Subtle well marker at x = 1.5 mm; dashed running-buffer -> resolving-gel boundary at x = 2.0 mm on discontinuous lanes.
             let y_well = gel_top + (to_mm(WELL_X_M) / 20.0 * gel_h as f64).round() as i32;
             c.line(x0 - 4, y_well, x0, y_well, [210, 100, 100]);
             if case.discontinuous {
-                let y_sr = gel_top + (to_mm(STACK_RESOLVE_X_M) / 20.0 * gel_h as f64).round() as i32;
+                let y_sr = gel_top + (to_mm(GEL_START_X_M) / 20.0 * gel_h as f64).round() as i32;
                 let mut dx = 0;
                 while dx < lane_w {
                     c.line(x0 + dx, y_sr, (x0 + dx + 4).min(x0 + lane_w), y_sr, [150, 128, 70]);
@@ -645,7 +647,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             c.rect_outline(x0, gel_top, lane_w, gel_h, [75, 88, 108]);
 
-            // Companion trace box: DNA axial fluorescence (cyan) + local E-field (amber, 0..160 V/cm).
+            // Companion trace box: DNA axial fluorescence (cyan) + local E-field (amber, 0..120 V/cm).
             let px0 = x0 + lane_w + 8;
             c.rect(px0, gel_top, plot_w, gel_h, [20, 26, 38]);
             c.rect_outline(px0, gel_top, plot_w, gel_h, [55, 66, 84]);
@@ -653,7 +655,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut prev_e: Option<(i32, i32)> = None;
             for i in 0..=NX {
                 let y = gel_top + (i as f64 / NX as f64 * (gel_h - 1) as f64).round() as i32;
-                let ex = px0 + 2 + ((prof.e_v_cm[i] / 160.0).clamp(0.0, 1.0) * (plot_w - 4) as f64).round() as i32;
+                let ex = px0 + 2 + ((prof.e_v_cm[i] / 120.0).clamp(0.0, 1.0) * (plot_w - 4) as f64).round() as i32;
                 let dx = px0 + 2 + ((prof.dna[i] / color_cap).clamp(0.0, 1.0) * (plot_w - 4) as f64).round() as i32;
                 if let Some((lx, ly)) = prev_e {
                     c.line(lx, ly, ex, y, [235, 168, 60]);
@@ -721,7 +723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             c.rect(cb_x + 92 + i, cb_y, 1, 12, col);
         }
         c.rect_outline(cb_x + 92, cb_y, 160, 12, [90, 102, 120]);
-        c.text(cb_x + 262, cb_y + 2, 1, "0 -> 4.8X SINGLE BAND | RED: WELL (2MM) | DASHED: STACK->RESOLVE (4.5MM) | 100-1517BP", [165, 178, 196]);
+        c.text(cb_x + 262, cb_y + 2, 1, "0 -> 4.8X SINGLE BAND | RED: 0.2MM PLUG (1.5MM) | DASHED: GEL START (2MM) | 100-1517BP", [165, 178, 196]);
 
         let file = out_dir.join(format!("frame_{fi:05}.png"));
         c.write_png(&file)?;
