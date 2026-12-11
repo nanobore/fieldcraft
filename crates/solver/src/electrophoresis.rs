@@ -33,8 +33,8 @@ use fieldcraft_fem::transport::{
 use fieldcraft_fem::{DofLayout, DofSet};
 use fieldcraft_model::{
     BoundaryCondition, CouplingMode, Detector, DetectorKind, ELECTRIC_POTENTIAL_DOF, Electrophoresis, ElementEdge, ElementFace, ElementKind, FARADAY,
-    H_PLUS_DIFFUSIVITY, H_PLUS_MOBILITY, InitialConcentration, Load, Model, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, Procedure, Resolved,
-    SectionKind, Species, Step, TEMPERATURE_DOF, ThermalCoupling, TimeIntegrator, solve_local_ph, water_ions,
+    GelKind, H_PLUS_DIFFUSIVITY, H_PLUS_MOBILITY, InitialConcentration, Load, MobilityLaw, Model, OH_MINUS_DIFFUSIVITY, OH_MINUS_MOBILITY, Procedure,
+    Resolved, SectionKind, Species, Step, TEMPERATURE_DOF, ThermalCoupling, TimeIntegrator, solve_local_ph, water_ions,
 };
 
 use crate::cholesky::{Factor, FactorError, UpperColumns};
@@ -269,6 +269,7 @@ struct Elem {
     eof_mobility: f64,
     thermal_k: [f64; 3],
     thermal_rho_cp: f64,
+    gel: Option<GelKind>,
 }
 
 impl Elem {
@@ -351,9 +352,10 @@ impl ElectricMesh {
                 ([0.0; 3], 0.0)
             };
             let set = resolved.sets.get(&section.set).ok_or_else(|| Error::Invalid(format!("set `{}` is not resolved", section.set)))?;
+            let gel = material.gel;
             for &label in &set.elements {
                 let el = model.element(label).ok_or_else(|| Error::Invalid(format!("element {label} is missing")))?;
-                raw.push((label, el.kind, el.nodes.clone(), thickness, conductivity, eof, thermal_k, thermal_rho_cp));
+                raw.push((label, el.kind, el.nodes.clone(), thickness, conductivity, eof, thermal_k, thermal_rho_cp, gel));
             }
         }
         if raw.is_empty() {
@@ -371,7 +373,7 @@ impl ElectricMesh {
             .collect::<Result<_>>()?;
         let is_axi = axisymmetric.unwrap_or(false);
         let mut elements = Vec::with_capacity(raw.len());
-        for (label, kind, nodes, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp) in raw {
+        for (label, kind, nodes, thickness, conductivity, eof_mobility, thermal_k, thermal_rho_cp, gel) in raw {
             let idx: Vec<usize> = nodes.iter().filter_map(|n| layout.node(*n)).collect();
             let el_xyz = idx.iter().filter_map(|i| xyz.get(*i).copied()).collect();
             elements.push(Elem {
@@ -385,6 +387,7 @@ impl ElectricMesh {
                 eof_mobility,
                 thermal_k,
                 thermal_rho_cp,
+                gel,
             });
         }
         Ok(ElectricMesh { labels, xyz, elements, layout, dim: dim.unwrap_or(3), default_thickness, axisymmetric: is_axi })
@@ -410,6 +413,24 @@ impl ElectricMesh {
             }
         }
         Ok(w)
+    }
+
+    /// Average element `GelKind::conductivity_factor()` at each node (for `IonInMedium` nodal
+    /// conductivity evaluation across multi-zone well/gel domains).
+    fn nodal_gel_factor(&self) -> Vec<f64> {
+        let n = self.labels.len();
+        let mut sum = vec![0.0; n];
+        let mut cnt = vec![0.0; n];
+        for e in &self.elements {
+            let f = e.gel.unwrap_or(GelKind::FreeSolution).conductivity_factor();
+            for &ni in &e.nodes {
+                if let (Some(s), Some(c)) = (sum.get_mut(ni), cnt.get_mut(ni)) {
+                    *s += f;
+                    *c += 1.0;
+                }
+            }
+        }
+        sum.iter().zip(&cnt).map(|(&s, &c)| if c > 0.0 { s / c } else { 1.0 }).collect()
     }
 }
 
@@ -857,7 +878,7 @@ fn add_outflow_boundary(
             let el_phi: Vec<f64> = el.nodes.iter().map(|&i| phi.get(i).copied().unwrap_or(0.0)).collect();
             let e_el = el.kernel()?.mean_electric_field(&el_phi).map_err(|err| Error::element(el.label, err))?;
             let e_mag = (e_el[0] * e_el[0] + e_el[1] * e_el[1] + e_el[2] * e_el[2]).sqrt();
-            let mu_base = sp.mobility.evaluate(e_mag);
+            let mu_base = sp.mobility.evaluate_in_gel(e_mag, el.gel);
             let eof = if electroosmotic { el.eof_mobility } else { 0.0 };
             let labels = model.face_nodes(fc).ok_or_else(|| Error::Invalid(format!("outflow face {}:{} is missing", fc.element, fc.face)))?;
             let idx: Vec<usize> = labels.iter().map(|l| mesh.node_of("species_outflow", *l)).collect::<Result<_>>()?;
@@ -885,7 +906,7 @@ fn add_outflow_boundary(
             let el_phi: Vec<f64> = el.nodes.iter().map(|&i| phi.get(i).copied().unwrap_or(0.0)).collect();
             let e_el = el.kernel()?.mean_electric_field(&el_phi).map_err(|err| Error::element(el.label, err))?;
             let e_mag = (e_el[0] * e_el[0] + e_el[1] * e_el[1] + e_el[2] * e_el[2]).sqrt();
-            let mu_base = sp.mobility.evaluate(e_mag);
+            let mu_base = sp.mobility.evaluate_in_gel(e_mag, el.gel);
             let eof = if electroosmotic { el.eof_mobility } else { 0.0 };
             let labels = model.edge_nodes(ed).ok_or_else(|| Error::Invalid(format!("outflow edge {}:{} is missing", ed.element, ed.edge)))?;
             let idx: Vec<usize> = labels.iter().map(|l| mesh.node_of("species_outflow", *l)).collect::<Result<_>>()?;
@@ -1691,6 +1712,7 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
     let mut conductivity_frames = Vec::new();
     if matches!(ep.coupling, CouplingMode::BufferEquilibrium { .. } | CouplingMode::Electroneutral { .. }) {
         let buffer_eq = matches!(ep.coupling, CouplingMode::BufferEquilibrium { .. });
+        let nodal_gel_fac = mesh.nodal_gel_factor();
         let mut ph_vec = vec![7.0; n_nodes];
         let mut sig_vec = vec![MIN_IONIC_CONDUCTIVITY; n_nodes];
         let mut ph_buf = Vec::with_capacity(ep.species.len());
@@ -1710,12 +1732,21 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
                 7.0
             };
             let mut sig = 0.0;
+            let mut eta_rel = 1.0;
+            let gel_f = nodal_gel_fac.get(n).copied().unwrap_or(1.0);
             for (s, sp) in ep.species.iter().enumerate() {
                 let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
                 let c_val = c0_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                if let Some(visc) = sp.viscosity {
+                    eta_rel = (eta_rel * visc.relative_viscosity(c_val)).min(100.0);
+                }
+                let mu_base = match sp.mobility {
+                    MobilityLaw::IonInMedium { free_mobility } => free_mobility * gel_f,
+                    _ => sp.mobility.evaluate(0.0),
+                };
                 // Charged subspecies has concentration α_i c_i with full valence z_i and full
                 // mobility μ_i, so σ = F Σ |z_i μ_i| α_i c_i (Saville & Palusinski 1986).
-                let mu_eff = sp.mobility.evaluate(0.0) * a;
+                let mu_eff = mu_base * a;
                 sig += FARADAY * (sp.valence * mu_eff).abs() * c_val;
             }
             if buffer_eq {
@@ -1723,7 +1754,7 @@ pub fn preview_electrophoresis_initial(model: &Model, step: Option<&str>, limits
                 sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
             }
             if let Some(slot) = sig_vec.get_mut(n) {
-                *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
+                *slot = (sig / eta_rel).max(MIN_IONIC_CONDUCTIVITY);
             }
         }
         conductivity_frames.push(sig_vec);
@@ -2070,7 +2101,8 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
     let mesh = ElectricMesh::new(model, &resolved, limits.max_dofs, require_electric, require_thermal)?;
     let warnings: Vec<String> = resolved.warnings.iter().map(ToString::to_string).collect();
 
-    if !matches!(ep.coupling, CouplingMode::Dilute) || ep.thermal_coupling.is_some() {
+    let has_viscosity = ep.species.iter().any(|s| s.viscosity.is_some());
+    if !matches!(ep.coupling, CouplingMode::Dilute) || ep.thermal_coupling.is_some() || has_viscosity {
         return solve_electrophoresis_coupled(model, &resolved, &mesh, step, ep, limits, warnings);
     }
 
@@ -2094,13 +2126,14 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
         for e in &mesh.elements {
             let el_phi: Vec<f64> = e.nodes.iter().map(|&i| electric.potential.get(i).copied().unwrap_or(0.0)).collect();
             let eof = if ep.electroosmotic { e.eof_mobility } else { 0.0 };
+            let d_el = sp.mobility.diffusivity_in_gel(sp.diffusivity, e.gel, ep.temperature);
             let (me, ae) = if integrator == TimeIntegrator::Fct {
                 e.kernel()?
-                    .advection_diffusion_galerkin_with_alpha(sp.diffusivity, &el_phi, None, |e_mag| sp.mobility.evaluate(e_mag), eof)
+                    .advection_diffusion_galerkin_with_alpha(d_el, &el_phi, None, |e_mag| sp.mobility.evaluate_in_gel(e_mag, e.gel), eof)
                     .map_err(|err| Error::element(e.label, err))?
             } else {
                 e.kernel()?
-                    .advection_diffusion_supg(sp.diffusivity, &el_phi, |e_mag| sp.mobility.evaluate(e_mag) + eof)
+                    .advection_diffusion_supg(d_el, &el_phi, |e_mag| sp.mobility.evaluate_in_gel(e_mag, e.gel) + eof)
                     .map_err(|err| Error::element(e.label, err))?
             };
             add_block(&mut m_mat, &transport_layout, &e.nodes, DofSet::CONCENTRATION, &me.data)?;
@@ -2648,84 +2681,119 @@ fn solve_electrophoresis_coupled(
     };
     let mut detector_tracker = DetectorTracker::new(&ep.detectors, &ep.species, mesh, resolved, frame_indices.len())?;
 
+    let has_viscosity = ep.species.iter().any(|s| s.viscosity.is_some());
+    let nodal_gel_fac = mesh.nodal_gel_factor();
     let mut ph_cur = vec![7.0; n_nodes];
     let mut nodal_e_mag = vec![0.0; n_nodes];
     let mut nodal_sigma = vec![MIN_IONIC_CONDUCTIVITY; n_nodes];
     let mut nodal_alpha: Vec<Vec<f64>> = vec![vec![1.0; n_nodes]; n_species];
+    let mut nodal_visc_factor = vec![1.0; n_nodes];
 
     // Helper: enforce local electroneutrality / acid–base pH equilibrium and update conductivity
-    // (including Tier 2c Walden temperature scaling when thermal_coupling is enabled).
-    let update_chemistry =
-        |c_all: &mut [Vec<f64>], ph: &mut [f64], e_mag: &[f64], temp: &[f64], sigma_out: &mut [f64], alpha_out: &mut [Vec<f64>]| {
-            let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
-            for n in 0..n_nodes {
-                let t_n = temp.get(n).copied().unwrap_or(ep.temperature);
-                let t_sig_fac = thermal_cfg.map_or(1.0, |tc| tc.conductivity_factor(t_n));
-                if dilute_mode {
-                    let sig = bg_sigma.get(n).copied().unwrap_or(MIN_IONIC_CONDUCTIVITY) * t_sig_fac;
-                    if let Some(slot) = sigma_out.get_mut(n) {
-                        *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
-                    }
-                    continue;
-                }
-                if let Some(ci_idx) = counter_ion_idx {
-                    let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
-                    let mut other_charge = 0.0;
-                    for (s, sp) in ep.species.iter().enumerate() {
-                        if s == ci_idx {
-                            continue;
-                        }
-                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                        other_charge += sp.valence * c_val;
-                    }
-                    let c_ci = (-other_charge / z_ci).max(0.0);
-                    if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
-                        *slot = c_ci;
-                    }
-                }
-                let ph_n = if buffer_eq {
-                    ph_buf.clear();
-                    for (s, sp) in ep.species.iter().enumerate() {
-                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                        ph_buf.push((sp.valence, sp.acid_base, c_val));
-                    }
-                    let guess = ph.get(n).copied().unwrap_or(7.0);
-                    let solved = solve_local_ph(&ph_buf, guess);
-                    if let Some(slot) = ph.get_mut(n) {
-                        *slot = solved;
-                    }
-                    solved
-                } else {
-                    7.0
-                };
-
-                let em = e_mag.get(n).copied().unwrap_or(0.0);
-                let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
+    // and Walden viscosity scaling (including Tier 2c temperature scaling when thermal_coupling is
+    // enabled and any neutral viscosity agents such as glycerol, Ficoll, or sucrose).
+    let update_chemistry = |c_all: &mut [Vec<f64>],
+                            ph: &mut [f64],
+                            e_mag: &[f64],
+                            temp: &[f64],
+                            sigma_out: &mut [f64],
+                            alpha_out: &mut [Vec<f64>],
+                            visc_out: &mut [f64]| {
+        let mut ph_buf: Vec<(f64, fieldcraft_model::AcidBase, f64)> = Vec::with_capacity(n_species);
+        for n in 0..n_nodes {
+            let t_n = temp.get(n).copied().unwrap_or(ep.temperature);
+            let t_sig_fac = thermal_cfg.map_or(1.0, |tc| tc.conductivity_factor(t_n));
+            let mut eta_rel = 1.0;
+            if has_viscosity {
                 for (s, sp) in ep.species.iter().enumerate() {
-                    let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
-                    if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
-                        *slot = a;
+                    if let Some(visc) = sp.viscosity {
+                        let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                        eta_rel = (eta_rel * visc.relative_viscosity(c_val)).min(100.0);
                     }
-                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
-                    let mu_eff = sp.mobility.evaluate(em) * a;
-                    // Charged subspecies has concentration α_i c_i with full ionic valence z_i and
-                    // full mobility μ_i, so conductivity is linear in α_i:
-                    // σ = F Σ |z_i μ_i| α_i c_i = F Σ |z_i μ_i^eff| c_i (Saville & Palusinski 1986;
-                    // Bercovici, Lele & Santiago 2009).
-                    sig += FARADAY * (sp.valence * mu_eff).abs() * c_val;
-                }
-                if buffer_eq {
-                    let (h, oh) = water_ions(ph_n);
-                    sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
-                }
-                if let Some(slot) = sigma_out.get_mut(n) {
-                    *slot = (sig * t_sig_fac).max(MIN_IONIC_CONDUCTIVITY);
                 }
             }
-        };
+            let visc_f = (1.0 / eta_rel).clamp(0.01, 1.0);
+            if let Some(slot) = visc_out.get_mut(n) {
+                *slot = visc_f;
+            }
+            if dilute_mode {
+                let sig = bg_sigma.get(n).copied().unwrap_or(MIN_IONIC_CONDUCTIVITY) * t_sig_fac * visc_f;
+                if let Some(slot) = sigma_out.get_mut(n) {
+                    *slot = sig.max(MIN_IONIC_CONDUCTIVITY);
+                }
+                continue;
+            }
+            if let Some(ci_idx) = counter_ion_idx {
+                let z_ci = ep.species.get(ci_idx).map_or(1.0, |s| s.valence);
+                let mut other_charge = 0.0;
+                for (s, sp) in ep.species.iter().enumerate() {
+                    if s == ci_idx {
+                        continue;
+                    }
+                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                    other_charge += sp.valence * c_val;
+                }
+                let c_ci = (-other_charge / z_ci).max(0.0);
+                if let Some(slot) = c_all.get_mut(ci_idx).and_then(|v| v.get_mut(n)) {
+                    *slot = c_ci;
+                }
+            }
+            let ph_n = if buffer_eq {
+                ph_buf.clear();
+                for (s, sp) in ep.species.iter().enumerate() {
+                    let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                    ph_buf.push((sp.valence, sp.acid_base, c_val));
+                }
+                let guess = ph.get(n).copied().unwrap_or(7.0);
+                let solved = solve_local_ph(&ph_buf, guess);
+                if let Some(slot) = ph.get_mut(n) {
+                    *slot = solved;
+                }
+                solved
+            } else {
+                7.0
+            };
+
+            let em = e_mag.get(n).copied().unwrap_or(0.0);
+            let gel_f = nodal_gel_fac.get(n).copied().unwrap_or(1.0);
+            let mut sig = bg_sigma.get(n).copied().unwrap_or(0.0);
+            for (s, sp) in ep.species.iter().enumerate() {
+                let a = if buffer_eq { sp.acid_base.ionized_fraction(ph_n) } else { 1.0 };
+                if let Some(slot) = alpha_out.get_mut(s).and_then(|v| v.get_mut(n)) {
+                    *slot = a;
+                }
+                if sp.valence == 0.0 {
+                    continue;
+                }
+                let c_val = c_all.get(s).and_then(|v| v.get(n)).copied().unwrap_or(0.0).max(0.0);
+                let mu_base = match sp.mobility {
+                    MobilityLaw::IonInMedium { free_mobility } => free_mobility * gel_f,
+                    _ => sp.mobility.evaluate(em),
+                };
+                let mu_eff = mu_base * a;
+                // Charged subspecies has concentration α_i c_i with full ionic valence z_i and
+                // full mobility μ_i, so conductivity is linear in α_i:
+                // σ = F Σ |z_i μ_i| α_i c_i = F Σ |z_i μ_i^eff| c_i (Saville & Palusinski 1986;
+                // Bercovici, Lele & Santiago 2009).
+                sig += FARADAY * (sp.valence * mu_eff).abs() * c_val;
+            }
+            if buffer_eq {
+                let (h, oh) = water_ions(ph_n);
+                sig += FARADAY * (H_PLUS_MOBILITY * h + OH_MINUS_MOBILITY.abs() * oh);
+            }
+            if let Some(slot) = sigma_out.get_mut(n) {
+                *slot = (sig * t_sig_fac * visc_f).max(MIN_IONIC_CONDUCTIVITY);
+            }
+        }
+    };
 
     // Helper: solve variable-conductivity electric conduction + optional diffusion current RHS.
-    let solve_phi = |sigma: &[f64], c_all: &[Vec<f64>], alpha: &[Vec<f64>], ph: &[f64]| -> Result<(Vec<f64>, Csr<f64>, Vec<f64>, usize)> {
+    let solve_phi = |sigma: &[f64],
+                     c_all: &[Vec<f64>],
+                     alpha: &[Vec<f64>],
+                     ph: &[f64],
+                     visc: &[f64]|
+     -> Result<(Vec<f64>, Csr<f64>, Vec<f64>, usize)> {
         let mut k = graph.zero_matrix(&mesh.layout);
         let mut f = f_curr.clone();
         let (h_nodal, oh_nodal): (Vec<f64>, Vec<f64>) =
@@ -2741,12 +2809,17 @@ fn solve_electrophoresis_coupled(
 
             if diffusion_potential {
                 let en = el.nodes.len();
+                let v_elem = if has_viscosity && !el.nodes.is_empty() {
+                    el.nodes.iter().map(|&i| visc.get(i).copied().unwrap_or(1.0)).sum::<f64>() / el.nodes.len() as f64
+                } else {
+                    1.0
+                };
                 for (s, sp) in ep.species.iter().enumerate() {
                     if sp.valence == 0.0 {
                         continue;
                     }
                     // Weak-electrolyte diffusive charge flux is -F z_i D_i ∇(α_i c_i),
-                    // capturing both α_i ∇c_i and c_i ∇α_i across moving pH fronts.
+                    // with Stokes-Einstein viscosity scaling so Nernst-Einstein stays exact.
                     let z_buf = [sp.valence; 20];
                     let el_z = z_buf.get(..en).unwrap_or_default();
                     let el_c_ion: Vec<f64> = el
@@ -2758,7 +2831,8 @@ fn solve_electrophoresis_coupled(
                             a * c
                         })
                         .collect();
-                    let df = kernel.diffusion_current_rhs(FARADAY * sp.diffusivity, el_z, &el_c_ion).map_err(|err| Error::element(el.label, err))?;
+                    let d_el = sp.mobility.diffusivity_in_gel(sp.diffusivity, el.gel, ep.temperature) * v_elem;
+                    let df = kernel.diffusion_current_rhs(FARADAY * d_el, el_z, &el_c_ion).map_err(|err| Error::element(el.label, err))?;
                     for (&ni, &val) in el.nodes.iter().zip(&df) {
                         if let Some(slot) = f.get_mut(ni) {
                             *slot += val;
@@ -2770,9 +2844,12 @@ fn solve_electrophoresis_coupled(
                     let el_oh: Vec<f64> = el.nodes.iter().map(|&i| oh_nodal.get(i).copied().unwrap_or(0.0)).collect();
                     let zp = ones_pos.get(..en).unwrap_or_default();
                     let zn = ones_neg.get(..en).unwrap_or_default();
-                    let df_h = kernel.diffusion_current_rhs(FARADAY * H_PLUS_DIFFUSIVITY, zp, &el_h).map_err(|err| Error::element(el.label, err))?;
-                    let df_oh =
-                        kernel.diffusion_current_rhs(FARADAY * OH_MINUS_DIFFUSIVITY, zn, &el_oh).map_err(|err| Error::element(el.label, err))?;
+                    let df_h = kernel
+                        .diffusion_current_rhs(FARADAY * H_PLUS_DIFFUSIVITY * v_elem, zp, &el_h)
+                        .map_err(|err| Error::element(el.label, err))?;
+                    let df_oh = kernel
+                        .diffusion_current_rhs(FARADAY * OH_MINUS_DIFFUSIVITY * v_elem, zn, &el_oh)
+                        .map_err(|err| Error::element(el.label, err))?;
                     for ((&ni, &vh), &voh) in el.nodes.iter().zip(&df_h).zip(&df_oh) {
                         if let Some(slot) = f.get_mut(ni) {
                             *slot += vh + voh;
@@ -2833,16 +2910,25 @@ fn solve_electrophoresis_coupled(
         Ok(())
     };
 
-    // Helper: assemble (M, A, outflow_weights) for one species at given φ, α, and temperature T.
-    let assemble_species = |s: usize, phi: &[f64], alpha: Option<&[f64]>, temp: &[f64]| -> Result<(Csr<f64>, Csr<f64>, Vec<f64>)> {
+    // Helper: assemble (M, A, outflow_weights) for one species at given φ, α, temperature T, and viscosity.
+    let assemble_species = |s: usize, phi: &[f64], alpha: Option<&[f64]>, temp: &[f64], visc: &[f64]| -> Result<(Csr<f64>, Csr<f64>, Vec<f64>)> {
         let sp = ep.species.get(s).ok_or_else(|| Error::Internal("species index out of range".into()))?;
         let (mut m_mat, mut a_mat) = (graph.zero_matrix(&transport_layout), graph.zero_matrix(&transport_layout));
-        // Combine acid–base ionized fraction α(pH) with Walden thermal mobility scaling μ(T)/μ(T_ref).
-        let combined_alpha: Option<Vec<f64>> = match (alpha, thermal_cfg) {
-            (Some(a), Some(tc)) => Some(a.iter().zip(temp).map(|(&ai, &ti)| ai * tc.mobility_factor(ti)).collect()),
-            (None, Some(tc)) => Some(temp.iter().map(|&ti| tc.mobility_factor(ti)).collect()),
-            (Some(a), None) => Some(a.to_vec()),
-            (None, None) => None,
+        // Combine acid–base ionized fraction α(pH), Walden thermal mobility scaling μ(T)/μ(T_ref),
+        // and Walden cosolute viscosity scaling 1 / η_rel(c).
+        let combined_alpha: Option<Vec<f64>> = if alpha.is_some() || thermal_cfg.is_some() || has_viscosity {
+            Some(
+                (0..n_nodes)
+                    .map(|i| {
+                        let a = alpha.and_then(|v| v.get(i).copied()).unwrap_or(1.0);
+                        let tm = thermal_cfg.map_or(1.0, |tc| tc.mobility_factor(temp.get(i).copied().unwrap_or(ep.temperature)));
+                        let vf = if has_viscosity { visc.get(i).copied().unwrap_or(1.0) } else { 1.0 };
+                        a * tm * vf
+                    })
+                    .collect(),
+            )
+        } else {
+            None
         };
         for e in &mesh.elements {
             let el_phi: Vec<f64> = e.nodes.iter().map(|&i| phi.get(i).copied().unwrap_or(0.0)).collect();
@@ -2852,18 +2938,24 @@ fn solve_electrophoresis_coupled(
             } else {
                 ep.temperature
             };
-            let d_eff = match thermal_cfg {
-                Some(tc) => sp.diffusivity * tc.diffusivity_factor(t_elem),
-                None => sp.diffusivity,
+            let v_elem = if has_viscosity && !e.nodes.is_empty() {
+                e.nodes.iter().map(|&i| visc.get(i).copied().unwrap_or(1.0)).sum::<f64>() / e.nodes.len() as f64
+            } else {
+                1.0
             };
-            let eof = if ep.electroosmotic { e.eof_mobility * thermal_cfg.map_or(1.0, |tc| tc.mobility_factor(t_elem)) } else { 0.0 };
+            let d_base = sp.mobility.diffusivity_in_gel(sp.diffusivity, e.gel, ep.temperature);
+            let d_eff = match thermal_cfg {
+                Some(tc) => d_base * tc.diffusivity_factor(t_elem) * v_elem,
+                None => d_base * v_elem,
+            };
+            let eof = if ep.electroosmotic { e.eof_mobility * thermal_cfg.map_or(1.0, |tc| tc.mobility_factor(t_elem)) * v_elem } else { 0.0 };
             let (me, ae) = if integrator == TimeIntegrator::Fct {
                 e.kernel()?
-                    .advection_diffusion_galerkin_with_alpha(d_eff, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate(em), eof)
+                    .advection_diffusion_galerkin_with_alpha(d_eff, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate_in_gel(em, e.gel), eof)
                     .map_err(|err| Error::element(e.label, err))?
             } else {
                 e.kernel()?
-                    .advection_diffusion_supg_with_alpha(d_eff, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate(em), eof)
+                    .advection_diffusion_supg_with_alpha(d_eff, &el_phi, el_alpha.as_deref(), |em| sp.mobility.evaluate_in_gel(em, e.gel), eof)
                     .map_err(|err| Error::element(e.label, err))?
             };
             add_block(&mut m_mat, &transport_layout, &e.nodes, DofSet::CONCENTRATION, &me.data)?;
@@ -2875,11 +2967,11 @@ fn solve_electrophoresis_coupled(
     };
 
     // Initial coupled electric state at t = 0.
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
-    let (phi_init, _, _, _) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_visc_factor);
+    let (phi_init, _, _, _) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur, &nodal_visc_factor)?;
     update_nodal_e_mag(&phi_init, &mut nodal_e_mag)?;
-    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
-    let (mut phi_cur, mut last_k, mut last_f, mut last_factor_entries) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
+    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_visc_factor);
+    let (mut phi_cur, mut last_k, mut last_f, mut last_factor_entries) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur, &nodal_visc_factor)?;
 
     let gmres_opts = GmresOptions::default();
     let mut total_gmres = vec![0usize; n_species];
@@ -2921,7 +3013,7 @@ fn solve_electrophoresis_coupled(
                     )));
                 }
                 let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-                let (_, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
+                let (_, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur, &nodal_visc_factor)?;
                 if let Some(slot) = last_outflow_w.get_mut(s) {
                     *slot = fw;
                 }
@@ -2967,8 +3059,8 @@ fn solve_electrophoresis_coupled(
                     *dst = upd;
                 }
             }
-            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
-            let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
+            update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_visc_factor);
+            let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur, &nodal_visc_factor)?;
             let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
             let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
             phi_cur = phi_new;
@@ -3021,7 +3113,7 @@ fn solve_electrophoresis_coupled(
                 continue;
             }
             let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-            let (m0, a0, fw0) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
+            let (m0, a0, fw0) = assemble_species(s, &phi_cur, alpha, &temp_cur, &nodal_visc_factor)?;
             if let Some(slot) = prev_flux_out.get_mut(s) {
                 *slot = dot_slice(&fw0, c_cur.get(s).map(Vec::as_slice).unwrap_or_default());
             }
@@ -3208,7 +3300,7 @@ fn solve_electrophoresis_coupled(
                             continue;
                         }
                         let alpha = buffer_eq.then(|| nodal_alpha.get(s).map(Vec::as_slice)).flatten();
-                        let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur)?;
+                        let (m_mat, a_mat, fw) = assemble_species(s, &phi_cur, alpha, &temp_cur, &nodal_visc_factor)?;
                         let c_a = c_stage_start.get(s).map(Vec::as_slice).unwrap_or_default();
                         if let Some((w_a, w_b)) = hist_blend {
                             let c_b_vec =
@@ -3293,8 +3385,8 @@ fn solve_electrophoresis_coupled(
                         }
                     }
 
-                    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha);
-                    let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur)?;
+                    update_chemistry(&mut c_cur, &mut ph_cur, &nodal_e_mag, &temp_cur, &mut nodal_sigma, &mut nodal_alpha, &mut nodal_visc_factor);
+                    let (phi_new, k_new, f_new, fe_new) = solve_phi(&nodal_sigma, &c_cur, &nodal_alpha, &ph_cur, &nodal_visc_factor)?;
                     let phi_scale = phi_new.iter().map(|v| v.abs()).fold(1.0e-12f64, f64::max);
                     let max_dphi = phi_new.iter().zip(&phi_old).map(|(a, b)| (a - b).abs() / phi_scale).fold(0.0f64, f64::max);
                     phi_cur = phi_new;

@@ -20,7 +20,8 @@ use fieldcraft_model::units::{DisplaySystem, Preset, Quantity};
 use fieldcraft_model::{
     AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Electrophoresis, ElectrophoresisNonlinear, ElectrophoresisTransient,
     ElementEdge, ElementKind, FARADAY, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE,
-    Section, SectionKind, Set, Species, Step, Target, ThermalCoupling, TimeIntegrator, dna_agarose_diffusivity, dna_page_diffusivity, gel_material,
+    Section, SectionKind, Set, Species, Step, Target, ThermalCoupling, TimeIntegrator, ViscosityLaw, ViscosityPreset, dna_agarose_diffusivity,
+    dna_free_diffusivity, dna_page_diffusivity, gel_material,
 };
 use fieldcraft_solver::{ElectrophoresisResult, Limits, StepResult, solve_electrophoresis};
 use flate2::Compression;
@@ -133,11 +134,16 @@ struct ChannelSpecJson {
     nx: usize,
     #[serde(default = "default_ny")]
     ny: usize,
+    /// Optional free-solution liquid sample well region `[0, well_length_mm]` ahead of the gel
+    /// interface (when set, elements with `x < well_length_mm` use `FreeSolution` and elements
+    /// with `x >= well_length_mm` use `spec.gel`, with multi-region `DnaInMedium` / `IonInMedium`).
+    #[serde(default)]
+    well_length_mm: Option<f64>,
 }
 
 impl Default for ChannelSpecJson {
     fn default() -> Self {
-        ChannelSpecJson { length_mm: 30.0, width_mm: 2.0, depth_mm: 2.0, nx: 300, ny: 1 }
+        ChannelSpecJson { length_mm: 30.0, width_mm: 2.0, depth_mm: 2.0, nx: 300, ny: 1, well_length_mm: None }
     }
 }
 
@@ -195,6 +201,12 @@ struct IonSpecJson {
     acid_base: Option<String>,
     #[serde(default)]
     pka: Option<f64>,
+    /// Optional custom molecular diffusivity (m²/s) for neutral cosolutes or custom ions.
+    #[serde(default)]
+    diffusivity: Option<f64>,
+    /// Optional viscosity law for neutral density/viscosity modifiers (glycerol, Ficoll, sucrose, etc.).
+    #[serde(default)]
+    viscosity: Option<ViscosityLaw>,
     /// `"uniform"`, `"interface"`, or `"plug"`.
     mode: String,
     #[serde(default)]
@@ -256,11 +268,21 @@ fn parse_ion_preset(name: &str) -> Result<IonPreset, Box<dyn std::error::Error>>
     }
 }
 
+fn parse_viscosity_preset(name: &str) -> Option<ViscosityPreset> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "glycerol" | "glyc" => Some(ViscosityPreset::Glycerol),
+        "ficoll" | "ficoll400" | "ficoll_400" => Some(ViscosityPreset::Ficoll400),
+        "sucrose" => Some(ViscosityPreset::Sucrose),
+        _ => None,
+    }
+}
+
 fn build_channel_from_json(ch: &ChannelSpecJson, gel: GelKind) -> Result<Model, Box<dyn std::error::Error>> {
     let mut m = Model::default();
     let len_m = from_mm(ch.length_mm);
     let wid_m = from_mm(ch.width_mm);
     let dep_m = from_mm(ch.depth_mm);
+    let well_len_m = ch.well_length_mm.map(from_mm);
     let (nx, ny) = (ch.nx.max(2), ch.ny.max(1));
     let nid = |i: usize, j: usize| (j * (nx + 1) + i + 1) as u32;
     let mut cathode_nodes = Vec::new();
@@ -279,20 +301,26 @@ fn build_channel_from_json(ch: &ChannelSpecJson, gel: GelKind) -> Result<Model, 
             }
         }
     }
-    let mut elems = Vec::with_capacity(nx * ny);
+    let mut well_elems = Vec::new();
+    let mut gel_elems = Vec::with_capacity(nx * ny);
     let mut anode_edges = Vec::with_capacity(ny);
     let mut eid = 0u32;
     for j in 0..ny {
         for i in 0..nx {
             eid += 1;
             m.set_element(eid, ElementKind::Quad4, vec![nid(i, j), nid(i + 1, j), nid(i + 1, j + 1), nid(i, j + 1)])?;
-            elems.push(eid);
+            let x_mid = len_m * ((i as f64 + 0.5) / nx as f64);
+            if well_len_m.is_some_and(|wl| x_mid < wl) {
+                well_elems.push(eid);
+            } else {
+                gel_elems.push(eid);
+            }
             if i + 1 == nx {
                 anode_edges.push(ElementEdge { element: eid, edge: 2 });
             }
         }
     }
-    m.add_set("gel", Set { elements: elems, ..Set::default() })?;
+    m.add_set("gel", Set { elements: gel_elems, ..Set::default() })?;
     m.add_set("cathode", Set { nodes: cathode_nodes, ..Set::default() })?;
     m.add_set("anode", Set { nodes: anode_nodes, edges: anode_edges, ..Set::default() })?;
     let mat = gel_material(gel, BufferPreset::Tg1x)?;
@@ -307,6 +335,21 @@ fn build_channel_from_json(ch: &ChannelSpecJson, gel: GelKind) -> Result<Model, 
             reference_point: None,
         },
     )?;
+    if !well_elems.is_empty() {
+        m.add_set("well", Set { elements: well_elems, ..Set::default() })?;
+        let well_mat = gel_material(GelKind::FreeSolution, BufferPreset::Tg1x)?;
+        m.add_material("WellMat", well_mat)?;
+        m.add_section(
+            "WellSec",
+            Section {
+                set: "well".into(),
+                material: "WellMat".into(),
+                kind: SectionKind::PlaneStress { thickness: dep_m },
+                formulation: Default::default(),
+                reference_point: None,
+            },
+        )?;
+    }
     Ok(m)
 }
 
@@ -330,6 +373,7 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
     let x0 = (well_x - 0.5 * well_w).max(0.0);
     let x1 = (well_x + 0.5 * well_w).min(len_m);
     let interface_w = 0.00015;
+    let multi_zone = spec.channel.well_length_mm.is_some_and(|w| w > 0.0);
     let mut species = Vec::new();
     for ion in &case.ions {
         let initial = match ion.mode.trim().to_ascii_lowercase().as_str() {
@@ -358,20 +402,32 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
             other => return Err(format!("unknown ion mode `{other}` (expected uniform, interface, or plug)").into()),
         };
         let sp = if let Some(ref pname) = ion.preset {
-            parse_ion_preset(pname)?.species(gel, initial, t)
+            if let Some(vp) = parse_viscosity_preset(pname) {
+                vp.species(initial)
+            } else if multi_zone {
+                parse_ion_preset(pname)?.species_in_medium(initial, t)
+            } else {
+                parse_ion_preset(pname)?.species(gel, initial, t)
+            }
         } else {
             let name = ion.name.clone().ok_or("custom ion requires `name`")?;
-            let z = ion.valence.ok_or("custom ion requires `valence`")?;
-            let mu_free = ion.mobility.ok_or("custom ion requires `mobility` (m^2/(V*s))")?;
+            let z = ion.valence.unwrap_or(0.0);
+            let mu_free = ion.mobility.unwrap_or(0.0);
             let ab = match ion.acid_base.as_deref().unwrap_or("strong").to_ascii_lowercase().as_str() {
                 "strong" => AcidBase::Strong,
                 "weak_acid" => AcidBase::WeakAcid { pka: ion.pka.ok_or("weak_acid ion requires `pka`")? },
                 "weak_base" => AcidBase::WeakBase { pka: ion.pka.ok_or("weak_base ion requires `pka`")? },
                 other => return Err(format!("unknown acid_base `{other}`").into()),
             };
-            let mu = mu_free * gel.conductivity_factor();
-            let d = (mu.abs() * GAS_CONSTANT * t / (z.abs().max(1.0) * FARADAY)).max(1.0e-12);
-            Species { name, valence: z, diffusivity: d, mobility: MobilityLaw::Constant { mobility: mu }, initial, acid_base: ab }
+            let (mobility, d) = if multi_zone && mu_free != 0.0 {
+                let d_free = ion.diffusivity.unwrap_or_else(|| (mu_free.abs() * GAS_CONSTANT * t / (z.abs().max(1.0) * FARADAY)).max(1.0e-12));
+                (MobilityLaw::IonInMedium { free_mobility: mu_free }, d_free)
+            } else {
+                let mu = mu_free * gel.conductivity_factor();
+                let d_val = ion.diffusivity.unwrap_or_else(|| (mu.abs() * GAS_CONSTANT * t / (z.abs().max(1.0) * FARADAY)).max(1.0e-12));
+                (MobilityLaw::Constant { mobility: mu }, d_val)
+            };
+            Species { name, valence: z, diffusivity: d, mobility, initial, acid_base: ab, viscosity: ion.viscosity }
         };
         let (c_val, a_val) = if ion.mode.eq_ignore_ascii_case("interface") { (ion.cathode_mm, ion.gel_mm) } else { (ion.gel_mm, ion.gel_mm) };
         let cname = format!("{}_cathode", sp.name);
@@ -396,15 +452,19 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
     let use_box = case.plug_shape.eq_ignore_ascii_case("box");
     let sigma = well_w * FWHM_TO_SIGMA;
     for (bp, rel_amp) in bands {
-        let (mobility, diffusivity) = match gel {
-            GelKind::Page { total_percent, .. } | GelKind::SdsPage { total_percent, .. } => {
-                (MobilityLaw::DnaPage { base_pairs: bp, total_percent, mu0: DNA_FREE_MOBILITY }, dna_page_diffusivity(bp, total_percent, t))
+        let (mobility, diffusivity) = if multi_zone {
+            (MobilityLaw::DnaInMedium { base_pairs: bp, mu0: DNA_FREE_MOBILITY }, dna_free_diffusivity(bp, t))
+        } else {
+            match gel {
+                GelKind::Page { total_percent, .. } | GelKind::SdsPage { total_percent, .. } => {
+                    (MobilityLaw::DnaPage { base_pairs: bp, total_percent, mu0: DNA_FREE_MOBILITY }, dna_page_diffusivity(bp, total_percent, t))
+                }
+                GelKind::Agarose { concentration_percent } => (
+                    MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: concentration_percent, mu0: DNA_FREE_MOBILITY },
+                    dna_agarose_diffusivity(bp, concentration_percent, t),
+                ),
+                GelKind::FreeSolution => (MobilityLaw::Constant { mobility: DNA_FREE_MOBILITY }, dna_free_diffusivity(bp, t)),
             }
-            GelKind::Agarose { concentration_percent } => (
-                MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: concentration_percent, mu0: DNA_FREE_MOBILITY },
-                dna_agarose_diffusivity(bp, concentration_percent, t),
-            ),
-            GelKind::FreeSolution => (MobilityLaw::Constant { mobility: DNA_FREE_MOBILITY }, dna_agarose_diffusivity(bp, 0.2, t)),
         };
         let initial = if use_box {
             InitialConcentration::Box {
@@ -421,7 +481,15 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
                 background: 0.0,
             }
         };
-        species.push(Species { name: format!("dna_{}bp", bp as u32), valence: -1.0, diffusivity, mobility, initial, acid_base: AcidBase::Strong });
+        species.push(Species {
+            name: format!("dna_{}bp", bp as u32),
+            valence: -1.0,
+            diffusivity,
+            mobility,
+            initial,
+            acid_base: AcidBase::Strong,
+            viscosity: None,
+        });
     }
 
     let thermal_coupling = if case.surface_film > 0.0 {

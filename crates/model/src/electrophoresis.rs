@@ -395,6 +395,22 @@ pub enum MobilityLaw {
         #[serde(default = "default_sds_protein_mu0")]
         mu0: f64,
     },
+    /// Multi-region dsDNA mobility that evaluates automatically against each element's local
+    /// `Material.gel` (`FreeSolution` in liquid sample wells, `Page` in stacking/resolving/gradient
+    /// gels, or `Agarose`).
+    DnaInMedium {
+        /// Fragment length in base pairs (> 0).
+        base_pairs: f64,
+        /// Free-solution mobility μ₀, m²/(V·s) (defaults to [`DNA_FREE_MOBILITY`]).
+        #[serde(default = "default_dna_mu0")]
+        mu0: f64,
+    },
+    /// Multi-region small-ion mobility that scales `free_mobility` by each element's local
+    /// `GelKind::conductivity_factor()` (1.0 in free-solution wells, < 1.0 in gels).
+    IonInMedium {
+        /// Signed free-solution limiting mobility μ₀, m²/(V·s).
+        free_mobility: f64,
+    },
 }
 
 fn default_dna_mu0() -> f64 {
@@ -502,13 +518,27 @@ impl MobilityLaw {
                 positive("SDS-PAGE %T", total_percent)?;
                 finite("free-solution mobility mu0", mu0)?;
             }
+            MobilityLaw::DnaInMedium { base_pairs, mu0 } => {
+                positive("DNA length (base_pairs)", base_pairs)?;
+                finite("free-solution mobility mu0", mu0)?;
+            }
+            MobilityLaw::IonInMedium { free_mobility } => {
+                finite("ion free-solution mobility", free_mobility)?;
+            }
         }
         Ok(())
     }
 
     /// Evaluate the signed electrophoretic mobility μ(|E|) in m²/(V·s) at electric field magnitude
-    /// `e_mag` (V/m, non-negative).
+    /// `e_mag` (V/m, non-negative). For medium-dependent laws (`DnaInMedium`, `IonInMedium`),
+    /// evaluates in free solution; use [`Self::evaluate_in_gel`] inside element assembly.
     pub fn evaluate(&self, e_mag: f64) -> f64 {
+        self.evaluate_in_gel(e_mag, None)
+    }
+
+    /// Evaluate the signed electrophoretic mobility μ(|E|, gel) in m²/(V·s) inside an element
+    /// whose material carries `gel`.
+    pub fn evaluate_in_gel(&self, e_mag: f64, gel: Option<GelKind>) -> f64 {
         let e = e_mag.max(0.0);
         match *self {
             MobilityLaw::Constant { mobility } => mobility,
@@ -551,6 +581,32 @@ impl MobilityLaw {
                 let kr = 0.0042 * (rs + r_fiber) * (rs + r_fiber);
                 mu0 * libm::pow(10.0, -(kr * total_percent).min(3.0))
             }
+            MobilityLaw::DnaInMedium { base_pairs, mu0 } => match gel.unwrap_or(GelKind::FreeSolution) {
+                GelKind::FreeSolution => mu0,
+                GelKind::Agarose { concentration_percent } => {
+                    MobilityLaw::DnaAgarose { base_pairs, gel_percent: concentration_percent, mu0 }.evaluate(e)
+                }
+                GelKind::Page { total_percent, .. } | GelKind::SdsPage { total_percent, .. } => {
+                    MobilityLaw::DnaPage { base_pairs, total_percent, mu0 }.evaluate(e)
+                }
+            },
+            MobilityLaw::IonInMedium { free_mobility } => free_mobility * gel.unwrap_or(GelKind::FreeSolution).conductivity_factor(),
+        }
+    }
+
+    /// Evaluate the effective molecular diffusivity D (m²/s) inside an element carrying `gel`
+    /// at `temperature` (K). For fixed-medium laws, returns `base_diffusivity` unchanged.
+    pub fn diffusivity_in_gel(&self, base_diffusivity: f64, gel: Option<GelKind>, temperature: f64) -> f64 {
+        match *self {
+            MobilityLaw::DnaInMedium { base_pairs, .. } => match gel.unwrap_or(GelKind::FreeSolution) {
+                GelKind::FreeSolution => dna_free_diffusivity(base_pairs, temperature),
+                GelKind::Agarose { concentration_percent } => dna_agarose_diffusivity(base_pairs, concentration_percent, temperature),
+                GelKind::Page { total_percent, .. } | GelKind::SdsPage { total_percent, .. } => {
+                    dna_page_diffusivity(base_pairs, total_percent, temperature)
+                }
+            },
+            MobilityLaw::IonInMedium { .. } => base_diffusivity * gel.unwrap_or(GelKind::FreeSolution).conductivity_factor(),
+            _ => base_diffusivity,
         }
     }
 }
@@ -1288,6 +1344,94 @@ impl AssayTemplate {
     }
 }
 
+/// Relative solution viscosity `η(c) / η₀ >= 1` induced by a neutral density/viscosity agent
+/// (glycerol, Ficoll 400, sucrose, PEG, dextran, urea, etc.). In Tier 2 coupled electrophoresis,
+/// local ionic conductivity, species mobilities, and Stokes–Einstein diffusivities scale inversely
+/// with the product of all active agents' relative viscosities (`1 / ∏ η_rel(c_s)`), obeying
+/// Walden's rule `μ · η = const` (Cheng, *Ind. Eng. Chem. Res.* 47:3285–3288, 2008; Huggins 1942).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViscosityLaw {
+    /// Exponential (Arrhenius / Martin) viscosity law `η / η₀ = exp(k₁ c + k₂ c²)` for `c >= 0`.
+    Exponential {
+        k1: f64,
+        #[serde(default)]
+        k2: f64,
+    },
+    /// Huggins–Kramer polynomial viscosity law `η / η₀ = 1 + a₁ c + a₂ c² + a₃ c³` for `c >= 0`.
+    Polynomial {
+        a1: f64,
+        #[serde(default)]
+        a2: f64,
+        #[serde(default)]
+        a3: f64,
+    },
+}
+
+impl ViscosityLaw {
+    pub fn validate(&self) -> Result<()> {
+        match *self {
+            ViscosityLaw::Exponential { k1, k2 } => {
+                nonnegative("viscosity k1", k1)?;
+                nonnegative("viscosity k2", k2)?;
+            }
+            ViscosityLaw::Polynomial { a1, a2, a3 } => {
+                nonnegative("viscosity a1", a1)?;
+                nonnegative("viscosity a2", a2)?;
+                nonnegative("viscosity a3", a3)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Relative dynamic viscosity `η(c) / η₀` clamped to `[1.0, 100.0]` for numerical safety.
+    pub fn relative_viscosity(&self, concentration: f64) -> f64 {
+        let c = concentration.max(0.0);
+        let raw = match *self {
+            ViscosityLaw::Exponential { k1, k2 } => libm::exp((k1 * c + k2 * c * c).min(4.61)),
+            ViscosityLaw::Polynomial { a1, a2, a3 } => 1.0 + c * (a1 + c * (a2 + c * a3)),
+        };
+        raw.clamp(1.0, 100.0)
+    }
+}
+
+/// Common neutral loading-buffer density/viscosity modifiers with published 25 °C aqueous
+/// viscosity fits (concentration `c` in wt%, `0..60`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViscosityPreset {
+    /// Aqueous glycerol at 25 °C (Cheng, *Ind. Eng. Chem. Res.* 47:3285–3288, 2008;
+    /// `D₀ = 9.3e-10 m²/s`; `50 wt%` → `η_rel ≈ 5.6×`).
+    Glycerol,
+    /// Aqueous Ficoll 400 at 25 °C (Fissell et al. 2007; `D₀ = 4.0e-11 m²/s`;
+    /// `2.5 wt%` → `1.35×`, `10 wt%` → `3.8×`).
+    Ficoll400,
+    /// Aqueous sucrose at 25 °C (Swindells et al., NBS Circular 440, 1958;
+    /// `D₀ = 5.2e-10 m²/s`; `40 wt%` → `6.1×`).
+    Sucrose,
+}
+
+impl ViscosityPreset {
+    /// Build a neutral (`valence = 0`, `mobility = 0`) viscosity-modifying [`Species`] whose
+    /// concentration is expressed in `wt%` (`0..60`).
+    pub fn species(self, initial: InitialConcentration) -> Species {
+        let (name, d0, law) = match self {
+            ViscosityPreset::Glycerol => ("Glycerol", 9.3e-10, ViscosityLaw::Exponential { k1: 0.02081, k2: 2.742e-4 }),
+            ViscosityPreset::Ficoll400 => ("Ficoll400", 4.0e-11, ViscosityLaw::Exponential { k1: 0.115, k2: 1.8e-3 }),
+            ViscosityPreset::Sucrose => ("Sucrose", 5.2e-10, ViscosityLaw::Exponential { k1: 0.0255, k2: 5.0e-4 }),
+        };
+        Species {
+            name: name.into(),
+            valence: 0.0,
+            diffusivity: d0,
+            mobility: MobilityLaw::Constant { mobility: 0.0 },
+            initial,
+            acid_base: AcidBase::Strong,
+            viscosity: Some(law),
+        }
+    }
+}
+
 /// A migrating chemical or macromolecular species in an electrophoresis step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1309,6 +1453,10 @@ pub struct Species {
     /// for dynamic pH buffer equilibria in Tier 2).
     #[serde(default)]
     pub acid_base: AcidBase,
+    /// Optional solution viscosity contribution for neutral density/viscosity modifiers (glycerol,
+    /// Ficoll, sucrose, PEG, etc.) coupled via Walden's rule in Tier 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viscosity: Option<ViscosityLaw>,
 }
 
 impl Species {
@@ -1319,6 +1467,9 @@ impl Species {
         self.mobility.validate()?;
         self.initial.validate()?;
         self.acid_base.validate()?;
+        if let Some(v) = self.viscosity {
+            v.validate()?;
+        }
         match self.acid_base {
             AcidBase::WeakAcid { .. } if !(self.valence < 0.0) => {
                 return Err(Error::Invalid(format!(
@@ -1434,6 +1585,23 @@ impl IonPreset {
             mobility: MobilityLaw::Constant { mobility: mu },
             initial,
             acid_base: self.acid_base(),
+            viscosity: None,
+        }
+    }
+
+    /// Build a multi-region [`Species`] whose mobility and diffusivity automatically adapt to each
+    /// element's local `Material.gel` (`FreeSolution` well vs. `Page` / `Agarose` gel).
+    pub fn species_in_medium(self, initial: InitialConcentration, temperature: f64) -> Species {
+        let (name, z, mu_free) = self.data();
+        let d_free = (mu_free.abs() * GAS_CONSTANT * temperature / (z.abs() * FARADAY)).max(1.0e-12); // unit-factors: floor diffusivity in m²/s
+        Species {
+            name: name.to_string(),
+            valence: z,
+            diffusivity: d_free,
+            mobility: MobilityLaw::IonInMedium { free_mobility: mu_free },
+            initial,
+            acid_base: self.acid_base(),
+            viscosity: None,
         }
     }
 }
@@ -1494,6 +1662,7 @@ impl LadderPreset {
                         mobility: MobilityLaw::SdsPageProtein { kda, total_percent, mu0: SDS_PROTEIN_FREE_MOBILITY },
                         initial: initial.clone(),
                         acid_base: AcidBase::Strong,
+                        viscosity: None,
                     })
                     .collect()
             }
@@ -1526,6 +1695,7 @@ fn build_dna_ladder(sizes_bp: &[f64], gel: GelKind, initial: &InitialConcentrati
             mobility,
             initial: initial.clone(),
             acid_base: AcidBase::Strong,
+            viscosity: None,
         });
     }
     Ok(out)

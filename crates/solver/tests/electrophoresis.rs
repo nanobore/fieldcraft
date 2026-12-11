@@ -16,7 +16,7 @@ use fieldcraft_model::{
     AcidBase, BoundaryCondition, BufferPreset, CouplingMode, DNA_FREE_MOBILITY, Detector, DetectorKind, Electric, Electrophoresis,
     ElectrophoresisNonlinear, ElectrophoresisTransient, ElementKind, FARADAY, Formulation, GAS_CONSTANT, GelKind, InitialConcentration, IonPreset,
     LadderPreset, Load, Material, MobilityLaw, Model, Procedure, REFERENCE_TEMPERATURE, Section, SectionKind, Set, Species, Step, Target,
-    ThermalCoupling, TimeIntegrator, dna_agarose_diffusivity, gel_material,
+    ThermalCoupling, TimeIntegrator, ViscosityPreset, dna_agarose_diffusivity, dna_free_diffusivity, gel_material,
 };
 use fieldcraft_solver::{Limits, preview_electrophoresis_initial, solve_electric, solve_electrophoresis};
 
@@ -260,6 +260,7 @@ fn gaussian_band_drift_diffusion_matches_analytic_solution() {
         mobility: MobilityLaw::Constant { mobility: mu },
         initial: InitialConcentration::Gaussian { center: [x0, 0.0, 0.0], sigma: [sigma0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let ep = Electrophoresis {
         species: vec![sp],
@@ -321,6 +322,7 @@ fn steady_state_advection_diffusion_matches_peclet_closed_form() {
             mobility: MobilityLaw::Constant { mobility: mu },
             initial: InitialConcentration::Uniform { value: 0.0 },
             acid_base: AcidBase::Strong,
+            viscosity: None,
         }],
         transient: None,
         electroosmotic: false,
@@ -485,6 +487,7 @@ fn electrophoresis_is_thread_deterministic_and_refuses_hostile_inputs() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: -3.7e-8 },
         initial: well,
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let ep = Electrophoresis {
         species: vec![sp.clone()],
@@ -549,6 +552,7 @@ fn open_outflow_2d_and_3d_elutes_band_cleanly_without_pileup() {
         mobility: MobilityLaw::Constant { mobility: mu },
         initial: InitialConcentration::Gaussian { center: [x0, 0.0, 0.0], sigma: [sigma0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
 
     for is_3d in [false, true] {
@@ -716,6 +720,7 @@ fn strong_electrolyte_itp_matches_kohlrausch_regulating_function() {
         mobility: MobilityLaw::Constant { mobility: mu_te },
         initial: InitialConcentration::Interface { axis: 0, position: x_init, width: 0.0012, left: c_te0, right: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let na = IonPreset::Sodium.species(GelKind::FreeSolution, InitialConcentration::Uniform { value: c_le }, t);
 
@@ -825,6 +830,7 @@ fn weak_buffer_dna_itp_stacks_three_dna_bands_in_agarose_channel() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: dna_well.clone(),
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
 
     let mat = gel_material(gel, BufferPreset::Tae1x).unwrap();
@@ -929,6 +935,7 @@ fn resolution_plate_count_and_virtual_detector_electropherogram() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: bp, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: well.clone(),
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let ep = Electrophoresis {
         species: vec![make_dna(100.0), make_dna(500.0), make_dna(1500.0)],
@@ -1050,6 +1057,7 @@ fn geometry_agnostic_distance_and_potential_ics_on_l_shaped_channel() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: 200.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: InitialConcentration::DistanceBand { set: "cathode".into(), distance: 0.014, sigma: 0.002, amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let sp_pot = Species {
         name: "band_pot".into(),
@@ -1058,6 +1066,7 @@ fn geometry_agnostic_distance_and_potential_ics_on_l_shaped_channel() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: 200.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: InitialConcentration::PotentialBand { fraction: 0.30, sigma: 0.04, amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let ep = Electrophoresis {
         species: vec![sp_dist, sp_pot],
@@ -1124,6 +1133,7 @@ fn coupled_joule_heating_matches_parabolic_temperature_and_bows_dna_band() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: InitialConcentration::Gaussian { center: [0.008, 0.002, 0.003], sigma: [0.0012, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
 
     let ep_parabolic = Electrophoresis {
@@ -1354,6 +1364,7 @@ fn planar_25d_top_bottom_cooling_matches_analytical_temperature_rise() {
         mobility: MobilityLaw::DnaAgarose { base_pairs: 500.0, gel_percent: 1.0, mu0: DNA_FREE_MOBILITY },
         initial: InitialConcentration::Gaussian { center: [0.005, 0.002, 0.0], sigma: [0.001, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
         acid_base: AcidBase::Strong,
+        viscosity: None,
     };
     let ep = Electrophoresis {
         species: vec![sp],
@@ -1517,6 +1528,7 @@ fn tr_bdf2_and_bdf2_match_closed_form_gaussian_and_coupled_buffer_equilibrium() 
                 mobility: MobilityLaw::Constant { mobility: mu },
                 initial: InitialConcentration::Gaussian { center: [x0, 0.001, 0.0], sigma: [sig0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
                 acid_base: AcidBase::Strong,
+                viscosity: None,
             }],
             transient: Some(ElectrophoresisTransient { end_time: t_end, increment: dt, theta, frames: 5, integrator }),
             electroosmotic: false,
@@ -1645,6 +1657,7 @@ fn fct_eliminates_ghost_ripples_and_preserves_positivity_and_mass() {
             mobility: MobilityLaw::Constant { mobility: mu },
             initial: InitialConcentration::Gaussian { center: [x0, 0.001, 0.0], sigma: [sig0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
             acid_base: AcidBase::Strong,
+            viscosity: None,
         }],
         transient: Some(ElectrophoresisTransient { end_time: t_end, increment: dt, theta: 0.5, frames: 5, integrator: TimeIntegrator::Fct }),
         electroosmotic: false,
@@ -1741,4 +1754,151 @@ fn fct_eliminates_ghost_ripples_and_preserves_positivity_and_mass() {
     let ph_end = res2.ph_frames.last().unwrap();
     let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     assert!(ph_max > 9.20 && ph_max < 9.70, "FCT Jovin/Laemmli pH = {ph_max:.3} out of (9.20, 9.70)");
+}
+
+#[test]
+fn multi_zone_gel_interface_stacking_and_cosolute_viscosity_walden_coupling() {
+    // 1. Multi-zone channel: free-solution sample well (x < 6 mm) -> 6% PAGE resolving gel (x >= 6 mm).
+    //    1517 bp dsDNA migrates at free-solution speed in the well, then decelerates ~18x upon
+    //    crossing x = 6 mm, sharply compressing a 3 mm plug by >3x right at the gel interface.
+    let lx = 0.018;
+    let ly = 0.002;
+    let nx = 180; // 100 um
+    let well_nx = 60; // x = 6 mm gel interface
+    let mut m = Model::default();
+    let nid = |i: usize, j: usize| (j * (nx + 1) + i + 1) as u32;
+    let mut cathode = Vec::new();
+    let mut anode = Vec::new();
+    for j in 0..=1 {
+        let y = ly * j as f64;
+        for i in 0..=nx {
+            let x = lx * (i as f64 / nx as f64);
+            let l = nid(i, j);
+            m.set_node(l, [x, y, 0.0]).unwrap();
+            if i == 0 {
+                cathode.push(l);
+            }
+            if i == nx {
+                anode.push(l);
+            }
+        }
+    }
+    let mut well_elems = Vec::new();
+    let mut gel_elems = Vec::new();
+    for i in 0..nx {
+        let eid = (i + 1) as u32;
+        m.set_element(eid, ElementKind::Quad4, vec![nid(i, 0), nid(i + 1, 0), nid(i + 1, 1), nid(i, 1)]).unwrap();
+        if i < well_nx {
+            well_elems.push(eid);
+        } else {
+            gel_elems.push(eid);
+        }
+    }
+    m.add_set("well", Set { elements: well_elems, ..Set::default() }).unwrap();
+    m.add_set("gel", Set { elements: gel_elems, ..Set::default() }).unwrap();
+    m.add_set("cathode", Set { nodes: cathode, ..Set::default() }).unwrap();
+    m.add_set("anode", Set { nodes: anode, ..Set::default() }).unwrap();
+    m.add_material("WellMat", gel_material(GelKind::FreeSolution, BufferPreset::Tg1x).unwrap()).unwrap();
+    m.add_material("GelMat", gel_material(GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 }, BufferPreset::Tg1x).unwrap()).unwrap();
+    m.add_section(
+        "WellSec",
+        Section {
+            set: "well".into(),
+            material: "WellMat".into(),
+            kind: SectionKind::PlaneStress { thickness: 0.002 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    m.add_section(
+        "GelSec",
+        Section {
+            set: "gel".into(),
+            material: "GelMat".into(),
+            kind: SectionKind::PlaneStress { thickness: 0.002 },
+            formulation: Formulation::default(),
+            reference_point: None,
+        },
+    )
+    .unwrap();
+    m.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 36.0 }).unwrap();
+
+    let ep = Electrophoresis {
+        species: vec![Species {
+            name: "dna_1517bp".into(),
+            valence: -1.0,
+            diffusivity: dna_free_diffusivity(1517.0, REFERENCE_TEMPERATURE),
+            mobility: MobilityLaw::DnaInMedium { base_pairs: 1517.0, mu0: DNA_FREE_MOBILITY },
+            initial: InitialConcentration::Box { min: [0.002, -0.001, -0.001], max: [0.005, 0.003, 0.001], value: 1.0, background: 0.0 },
+            acid_base: AcidBase::Strong,
+            viscosity: None,
+        }],
+        transient: Some(ElectrophoresisTransient { end_time: 120.0, increment: 2.0, theta: 0.5, frames: 7, integrator: TimeIntegrator::Fct }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("GelInterfaceStack", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["c0", "a1"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("GelInterfaceStack"), &Limits::default()).unwrap();
+    let sp = &res.species[0];
+    let sig0 = sp.spread_history[0][0];
+    let sig1 = sp.spread_history.last().unwrap()[0];
+    assert!(
+        sig0 / sig1 > 3.0,
+        "1517 bp plug should compress >3x crossing liquid-well -> 6% PAGE interface (sig0={:.3}mm -> sig1={:.3}mm, ratio={:.2})",
+        sig0 * 1e3,
+        sig1 * 1e3,
+        sig0 / sig1
+    );
+
+    // 2. Neutral cosolute viscosity coupling (Glycerol 50 wt% -> eta_rel ~ 5.62x at 25 C):
+    //    local conductivity drops by 1/eta_rel identically in Tier 2 BufferEquilibrium.
+    let mat_free = gel_material(GelKind::FreeSolution, BufferPreset::Tg1x).unwrap();
+    let mut m_v = rect_channel_2d(0.010, 0.002, 0.002, 20, 1, mat_free);
+    m_v.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m_v.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 20.0 }).unwrap();
+    let tris = IonPreset::Tris.species_in_medium(InitialConcentration::Uniform { value: 25.0 }, REFERENCE_TEMPERATURE);
+    let gly = IonPreset::Glycinate.species_in_medium(InitialConcentration::Uniform { value: 192.0 }, REFERENCE_TEMPERATURE);
+    let glycerol =
+        ViscosityPreset::Glycerol.species(InitialConcentration::Interface { axis: 0, position: 0.005, width: 0.0002, left: 50.0, right: 0.0 });
+    let ep_v = Electrophoresis {
+        species: vec![tris, gly, glycerol],
+        transient: Some(ElectrophoresisTransient { end_time: 1.0, increment: 1.0, theta: 1.0, frames: 2, integrator: TimeIntegrator::Theta }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 8, tolerance: 1e-5, relaxation: 1.0 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step_v = Step::new("ViscCheck", Procedure::Electrophoresis(ep_v));
+    step_v.boundary_conditions = bset(&["c0", "a1"]);
+    m_v.add_step(step_v, None).unwrap();
+
+    let res_v = solve_electrophoresis(&m_v, Some("ViscCheck"), &Limits::default()).unwrap();
+    let sig_t0 = &res_v.conductivity_frames[0];
+    let mut sig_left = 0.0;
+    let mut sig_right = 0.0;
+    for (&lbl, &sv) in res_v.nodes.iter().zip(sig_t0) {
+        let x = m_v.node(lbl).unwrap().xyz[0];
+        if (x - 0.001).abs() < 1e-4 {
+            sig_left = sv;
+        }
+        if (x - 0.009).abs() < 1e-4 {
+            sig_right = sv;
+        }
+    }
+    let ratio = sig_right / sig_left;
+    // Cheng (2008) 50 wt% glycerol at 25 C -> eta_rel ~ 5.62x.
+    assert!((5.4..=5.8).contains(&ratio), "expected conductivity ratio ~5.62x across 50 wt% glycerol step, got {ratio:.3}x");
 }

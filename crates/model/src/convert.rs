@@ -549,10 +549,12 @@ impl Quantities for Step {
                     f(Q::Diffusivity, &mut sp.diffusivity);
                     match &mut sp.mobility {
                         crate::MobilityLaw::Constant { mobility } => f(Q::ElectrophoreticMobility, mobility),
+                        crate::MobilityLaw::IonInMedium { free_mobility } => f(Q::ElectrophoreticMobility, free_mobility),
                         crate::MobilityLaw::FergusonOgston { mu0, .. }
                         | crate::MobilityLaw::DnaAgarose { mu0, .. }
                         | crate::MobilityLaw::DnaPage { mu0, .. }
-                        | crate::MobilityLaw::SdsPageProtein { mu0, .. } => f(Q::ElectrophoreticMobility, mu0),
+                        | crate::MobilityLaw::SdsPageProtein { mu0, .. }
+                        | crate::MobilityLaw::DnaInMedium { mu0, .. } => f(Q::ElectrophoreticMobility, mu0),
                     }
                     match &mut sp.initial {
                         crate::InitialConcentration::Gaussian { center, sigma, .. } => {
