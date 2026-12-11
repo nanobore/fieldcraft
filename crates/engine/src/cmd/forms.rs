@@ -3719,6 +3719,18 @@ const MAX_FACTOR: Field = int("max_factor_entries", "Max factor entries", 1, sup
 const THREADS: Field = int("threads", "Threads", 1, 256).help("Threads to use; the session's setting when empty.").hint("the session's");
 
 pub const SOLVE_STATIC: &[Field] = &[STEP, MAX_DOFS, MAX_FACTOR, THREADS];
+pub const SOLVE_ELECTROPHORESIS: &[Field] = &[
+    STEP,
+    reference("initial_from_step", "Continue from step", C::SolvedStep)
+        .help("Optional solved electrophoresis step whose concentrations seed t = 0 (multi-stage voltage switching or fraction extraction).")
+        .hint("none"),
+    int("initial_from_frame", "Continuation frame", 0, 5_000)
+        .help("Frame index of `initial_from_step` to continue from; defaults to the last frame.")
+        .hint("last"),
+    MAX_DOFS,
+    MAX_FACTOR,
+    THREADS,
+];
 pub const SOLVE_NONLINEAR: &[Field] = &[
     STEP,
     MAX_DOFS,

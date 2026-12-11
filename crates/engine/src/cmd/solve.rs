@@ -11,8 +11,8 @@ use fieldcraft_model::units::Quantity;
 use fieldcraft_model::{BoxFace, DisplaySystem};
 use fieldcraft_parallel as parallel;
 use fieldcraft_solver::{
-    FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle, solve_cavity, solve_electric,
-    solve_electrophoresis, solve_frequency, solve_heat, solve_nonlinear, solve_static,
+    ElectrophoresisInitialState, FrequencyOptions, Limits, Location, MassKind, StaticResult, StepResult as ImplicitResult, solve_buckle,
+    solve_cavity, solve_electric, solve_electrophoresis_with_initial, solve_frequency, solve_heat, solve_nonlinear, solve_static,
 };
 use serde_json::{Value, json};
 
@@ -73,8 +73,8 @@ pub const ELECTRIC: CommandSpec = CommandSpec {
 pub const ELECTROPHORESIS: CommandSpec = CommandSpec {
     id: "solve.electrophoresis",
     label: "Solve Electrophoresis Step",
-    params: r#"{"step": "Separate", "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — coupled ohmic electric conduction and 2D/3D steady or transient multi-species SUPG drift–diffusion (DNA, proteins, electrolyte ions) with band centroids, spreads, peak positions, mass conservation and Joule power"#,
-    form: Some(super::forms::SOLVE_STATIC),
+    params: r#"{"step": "Separate", "initial_from_step"?: "Stage1", "initial_from_frame"?: 10, "max_dofs": 6000000, "max_factor_entries": 400000000, "threads": 8} — coupled ohmic electric conduction and 2D/3D steady or transient multi-species drift–diffusion (DNA, proteins, electrolyte ions) with band centroids, spreads, peak positions, mass conservation and Joule power; optional `initial_from_step` (and `initial_from_frame`, default last) continues from a solved electrophoresis step for multi-stage voltage switching or fraction extraction"#,
+    form: Some(super::forms::SOLVE_ELECTROPHORESIS),
     kind: CommandKind::Model,
     requires: &[Requirement::Analysable, Requirement::ElementMaterial, Requirement::ElementSection, Requirement::Step],
     run: run_electrophoresis,
@@ -471,11 +471,58 @@ fn run_electric(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(summary)
 }
 
+fn parse_electrophoresis_continuation(s: &Session, p: &Value) -> Result<Option<ElectrophoresisInitialState>> {
+    let from_step = opt::<String>(p, "initial_from_step")?;
+    let frame_opt = opt::<usize>(p, "initial_from_frame")?;
+    let Some(from_step) = from_step else {
+        if frame_opt.is_some() {
+            return Err(EngineError::invalid("initial_from_frame", "requires `initial_from_step`"));
+        }
+        return Ok(None);
+    };
+    let res =
+        s.result(&from_step).ok_or_else(|| EngineError::invalid("initial_from_step", format!("step `{from_step}` has no solved result yet")))?;
+    let StepResult::Implicit(ImplicitResult::Electrophoresis(prev)) = res.as_ref() else {
+        return Err(EngineError::invalid("initial_from_step", format!("step `{from_step}` is not a solved electrophoresis step")));
+    };
+    let n_frames = prev.times.len();
+    if n_frames == 0 {
+        return Err(EngineError::invalid("initial_from_step", format!("step `{from_step}` has no saved frames")));
+    }
+    let frame_idx = frame_opt.unwrap_or(n_frames - 1);
+    if frame_idx >= n_frames {
+        return Err(EngineError::invalid("initial_from_frame", format!("frame {frame_idx} out of range for step `{from_step}` ({n_frames} frames)")));
+    }
+    let mut state = ElectrophoresisInitialState::default();
+    for sp in &prev.species {
+        let Some(vals) = sp.frames.get(frame_idx) else {
+            return Err(EngineError::invalid(
+                "initial_from_step",
+                format!("species `{}` in step `{from_step}` is missing frame {frame_idx}", sp.name),
+            ));
+        };
+        if vals.len() != prev.nodes.len() {
+            return Err(EngineError::invalid(
+                "initial_from_step",
+                format!("species `{}` frame length {} does not match node count {}", sp.name, vals.len(), prev.nodes.len()),
+            ));
+        }
+        state.species.insert(sp.name.clone(), prev.nodes.iter().copied().zip(vals.iter().copied()).collect());
+    }
+    if let Some(t_vals) = prev.temperature_frames.get(frame_idx)
+        && t_vals.len() == prev.nodes.len()
+    {
+        state.temperature = Some(prev.nodes.iter().copied().zip(t_vals.iter().copied()).collect());
+    }
+    Ok(Some(state))
+}
+
 fn run_electrophoresis(s: &mut Session, p: &Value) -> Result<Value> {
     let limits = limits(p)?;
     let step = opt::<String>(p, "step")?;
+    let initial = parse_electrophoresis_continuation(s, p)?;
     let model = &s.model;
-    let r = with_threads(threads(s, p)?, || solve_electrophoresis(model, step.as_deref(), &limits))?;
+    let r = with_threads(threads(s, p)?, || solve_electrophoresis_with_initial(model, step.as_deref(), initial.as_ref(), &limits))?;
     let electrodes: Vec<Value> = r.electric.electrodes.iter().map(|e| json!({"name": e.name, "voltage": e.voltage, "current": e.current})).collect();
     let species: Vec<Value> = r
         .species

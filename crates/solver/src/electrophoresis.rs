@@ -2097,9 +2097,52 @@ fn frame_schedule(ep: &Electrophoresis, n_nodes: usize) -> (usize, f64, f64, Tim
     }
 }
 
+/// Initial nodal fields carried forward from a previously solved electrophoresis step
+/// (multi-stage voltage switching, preparative fraction extraction, or multi-step continuation).
+#[derive(Debug, Clone, Default)]
+pub struct ElectrophoresisInitialState {
+    /// Per-species `(node_label, concentration)` pairs.
+    pub species: BTreeMap<String, Vec<(u32, f64)>>,
+    /// Optional initial nodal temperature `(node_label, temperature [K])` for electro-thermal steps.
+    pub temperature: Option<Vec<(u32, f64)>>,
+}
+
+/// Map `(node_label, value)` continuation pairs onto `mesh.labels`, validating finiteness and
+/// mesh compatibility.
+fn map_initial_field(mesh: &ElectricMesh, name: &str, pairs: &[(u32, f64)]) -> Result<Vec<f64>> {
+    let mut by_label = BTreeMap::new();
+    for &(label, val) in pairs {
+        if !val.is_finite() {
+            return Err(Error::Invalid(format!("initial continuation field `{name}` has non-finite value at node {label}")));
+        }
+        by_label.insert(label, val);
+    }
+    let mut out = Vec::with_capacity(mesh.labels.len());
+    for &label in &mesh.labels {
+        let Some(&val) = by_label.get(&label) else {
+            return Err(Error::Invalid(format!(
+                "initial continuation field `{name}` is missing node {label} (continuation step must share the same mesh)"
+            )));
+        };
+        out.push(val);
+    }
+    Ok(out)
+}
+
 /// Solve an [`Procedure::Electrophoresis`] step (Tier 1 dilute or Tier 2 electroneutral /
 /// buffer-equilibrium, steady or transient).
 pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits) -> Result<ElectrophoresisResult> {
+    solve_electrophoresis_with_initial(model, step, None, limits)
+}
+
+/// Solve an [`Procedure::Electrophoresis`] step starting from optional nodal fields carried
+/// forward from a prior electrophoresis step (e.g., voltage switching or fraction extraction).
+pub fn solve_electrophoresis_with_initial(
+    model: &Model,
+    step: Option<&str>,
+    initial: Option<&ElectrophoresisInitialState>,
+    limits: &Limits,
+) -> Result<ElectrophoresisResult> {
     let resolved = model.resolve()?;
     let step = find_step(model, step, "electrophoresis", |p| matches!(p, Procedure::Electrophoresis(_)))?;
     let Procedure::Electrophoresis(ep) = &step.procedure else {
@@ -2117,7 +2160,7 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
 
     let has_viscosity = ep.species.iter().any(|s| s.viscosity.is_some());
     if !matches!(ep.coupling, CouplingMode::Dilute) || ep.thermal_coupling.is_some() || has_viscosity {
-        return solve_electrophoresis_coupled(model, &resolved, &mesh, step, ep, limits, warnings);
+        return solve_electrophoresis_coupled(model, &resolved, &mesh, step, ep, initial, limits, warnings);
     }
 
     // Tier 1: solve static ohmic electric conduction once for φ, E, J, and Joule heating.
@@ -2224,7 +2267,10 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             vec![c_sol]
         } else {
             // Transient integration: θ-method or L-stable 2nd-order BDF2 (with backward-Euler step 1).
-            let mut c = evaluate_species_initial(&mesh, &resolved, sp, &mut dist_cache, phi_norm.as_deref())?;
+            let mut c = match initial.and_then(|st| st.species.get(&sp.name)) {
+                Some(pairs) => map_initial_field(&mesh, &sp.name, pairs)?,
+                None => evaluate_species_initial(&mesh, &resolved, sp, &mut dist_cache, phi_norm.as_deref())?,
+            };
             // Enforce t = 0 prescribed values on initial state.
             let mut cur_prescribed = prescribed.clone();
             for &(idx, amp, base) in &bc_amplitudes {
@@ -2528,6 +2574,7 @@ fn solve_electrophoresis_coupled(
     mesh: &ElectricMesh,
     step: &Step,
     ep: &Electrophoresis,
+    initial: Option<&ElectrophoresisInitialState>,
     limits: &Limits,
     mut warnings: Vec<String>,
 ) -> Result<ElectrophoresisResult> {
@@ -2669,7 +2716,10 @@ fn solve_electrophoresis_coupled(
             }
         }
         let outflow = collect_outflow_targets(model, resolved, mesh, step, &sp.name)?;
-        let mut c0 = evaluate_species_initial(mesh, resolved, sp, &mut dist_cache, init_phi_norm.as_deref())?;
+        let mut c0 = match initial.and_then(|st| st.species.get(&sp.name)) {
+            Some(pairs) => map_initial_field(mesh, &sp.name, pairs)?,
+            None => evaluate_species_initial(mesh, resolved, sp, &mut dist_cache, init_phi_norm.as_deref())?,
+        };
         for &(idx, amp, base) in &bc_amplitudes {
             if let Some(slot) = c0.get_mut(idx) {
                 *slot = base * amp.value(0.0);
@@ -2696,7 +2746,10 @@ fn solve_electrophoresis_coupled(
     };
     let mut temp_cur: Vec<f64> = match thermal_cfg {
         Some(tc) => {
-            let mut t0 = vec![tc.initial_temperature; n_nodes];
+            let mut t0 = match initial.and_then(|st| st.temperature.as_deref()) {
+                Some(pairs) => map_initial_field(mesh, "temperature", pairs)?,
+                None => vec![tc.initial_temperature; n_nodes],
+            };
             if let Some(ts) = &thermal_sys {
                 for (ti, &p) in t0.iter_mut().zip(&ts.prescribed) {
                     if let Some(v) = p {
