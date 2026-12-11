@@ -967,7 +967,7 @@ pub fn dna_bend_2d() -> Value {
                 "procedure": {
                     "type": "electrophoresis",
                     "species": [dna(100.0), dna(1000.0)],
-                    "transient": {"end_time": 270.0, "increment": 1.0, "theta": 0.75, "frames": 28},
+                    "transient": {"end_time": 270.0, "increment": 1.0, "integrator": "fct", "frames": 28},
                     "electroosmotic": false,
                     "joule_heating": true,
                     "temperature": 25.0,
@@ -1110,7 +1110,7 @@ pub fn dna_bend_pinch_2d() -> Value {
                 "procedure": {
                     "type": "electrophoresis",
                     "species": [dna(100.0), dna(1000.0)],
-                    "transient": {"end_time": 300.0, "increment": 1.5, "theta": 0.75, "frames": 31},
+                    "transient": {"end_time": 300.0, "increment": 0.75, "integrator": "fct", "frames": 31},
                     "electroosmotic": false,
                     "joule_heating": true,
                     "temperature": 25.0,

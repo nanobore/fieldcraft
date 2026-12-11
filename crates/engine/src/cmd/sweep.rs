@@ -402,7 +402,7 @@ fn apply_case_overrides(s: &mut Session, step_name: &str, case: &SweepCase) -> R
                     MobilityLaw::FergusonOgston { gel_percent, .. } => {
                         *gel_percent = gp;
                     }
-                    MobilityLaw::Constant { .. } => {}
+                    MobilityLaw::Constant { .. } | MobilityLaw::DnaInMedium { .. } | MobilityLaw::IonInMedium { .. } => {}
                 }
             }
         }

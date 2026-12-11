@@ -1884,16 +1884,30 @@ impl FctOperator {
         mat
     }
 
-    /// Smallest `θ ∈ [0.5, 1.0]` guaranteeing `(M_L − (1 − θ) Δt L)` has strictly positive
-    /// diagonal entries on every free node (unconditional positivity at arbitrary Courant number).
-    fn cfl_theta(&self, dt: f64, prescribed: &[Option<f64>]) -> f64 {
+    /// Smallest `θ ∈ [0.5, 1.0]` guaranteeing `(M_L − (1 − θ) Δt L)` preserves positivity and the
+    /// local discrete maximum principle on the active support (nodes `i` where `c_prev` is nonzero
+    /// at `i` or any graph neighbor `j` in row `i` of `L`, or all free nodes when `c_prev` is
+    /// `None`). Skipping completely empty high-speed zones (such as an empty free-solution loading
+    /// well after DNA enters the gel) keeps second-order `θ = 0.5` in the gel.
+    fn cfl_theta(&self, dt: f64, prescribed: &[Option<f64>], c_prev: Option<&[f64]>) -> f64 {
         if dt <= 0.0 {
             return 0.5;
         }
+        let thresh = c_prev.map(|c| {
+            let c_max = c.iter().copied().fold(0.0_f64, f64::max);
+            1.0e-12 * c_max
+        });
         let mut min_ratio = f64::INFINITY;
         for (i, (&mi, &li)) in self.m_l.iter().zip(&self.l_diag).enumerate() {
             if prescribed.get(i).copied().flatten().is_some() {
                 continue;
+            }
+            if let (Some(c), Some(t)) = (c_prev, thresh) {
+                let (cols, _) = self.l_mat.row(i);
+                let active = cols.iter().any(|&j| c.get(j).copied().unwrap_or(0.0) > t);
+                if !active {
+                    continue;
+                }
             }
             if li > 0.0 {
                 let ratio = mi / (dt * li);
@@ -2225,7 +2239,7 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
             }
 
             let fct_op = (integrator == TimeIntegrator::Fct).then(|| FctOperator::build(&m_mat, &a_mat));
-            let th_fct = fct_op.as_ref().map_or(theta, |f| f.cfl_theta(dt, &prescribed));
+            let th_fct = fct_op.as_ref().map_or(theta, |f| f.cfl_theta(dt, &prescribed, None));
             let (lhs_main, rhs_explicit, lhs_be_opt) = match integrator {
                 TimeIntegrator::Theta => (m_mat.add_scaled(theta * dt, &a_mat)?, Some(m_mat.add_scaled(-(1.0 - theta) * dt, &a_mat)?), None),
                 TimeIntegrator::Bdf2 => (m_mat.add_scaled((2.0 / 3.0) * dt, &a_mat)?, None, Some(m_mat.add_scaled(dt, &a_mat)?)),
@@ -2245,6 +2259,7 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
                 Some(fs) if fs.a_ff.n > 0 => Some(Preconditioner::ilu0(&fs.a_ff)?),
                 _ => None,
             };
+            let mut fct_use_m_precond = false;
             let mut f_prev_buf = vec![0.0; n_nodes];
             let mut f_next_buf = vec![0.0; n_nodes];
 
@@ -2424,9 +2439,23 @@ pub fn solve_electrophoresis(model: &Model, step: Option<&str>, limits: &Limits)
                         for ((rci, &fp), &fnx) in rc.iter_mut().zip(&f_prev_buf).zip(&f_next_buf) {
                             *rci += fp + fnx;
                         }
-                        if let Some(pre) = &pre_main {
+                        if let (Some(p_main), Some(p_lo)) = (&pre_main, &pre_fct_lo) {
                             let b_f = free_main.reduced_rhs(&lhs_main, &rc, &cur_prescribed);
-                            let stats = solve_gmres(&free_main.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                            let active_pre = if fct_use_m_precond { p_lo } else { p_main };
+                            let stats = match solve_gmres(&free_main.a_ff, active_pre, &b_f, &mut x_f, gmres_opts) {
+                                Ok(s) => s,
+                                Err(Error::NotConverged(_)) if !fct_use_m_precond => {
+                                    // Pure-Galerkin ILU(0) hit a near-zero pivot at high local Cr;
+                                    // switch permanently to the strictly diagonally dominant
+                                    // M-matrix preconditioner `ILU(0)(M_L + θ Δt L)`.
+                                    fct_use_m_precond = true;
+                                    for (slot, &i) in x_f.iter_mut().zip(&free_main.free_to_node) {
+                                        *slot = c.get(i).copied().unwrap_or(0.0);
+                                    }
+                                    solve_gmres(&free_main.a_ff, p_lo, &b_f, &mut x_f, gmres_opts)?
+                                }
+                                Err(e) => return Err(e),
+                            };
                             total_iters += stats.iterations;
                         }
                         let u_h = free_main.expand(&x_f, &cur_prescribed);
@@ -3211,7 +3240,8 @@ fn solve_electrophoresis_coupled(
                     }
                     let (dt_exp_s, fw_p_s, fw_n_s) = if integrator == TimeIntegrator::Fct {
                         let pres_s = cur_prescribed.get(s).map(Vec::as_slice).unwrap_or_default();
-                        let th_s = prev_fct.get(s).and_then(Option::as_ref).map_or(0.5, |f| f.cfl_theta(dt, pres_s));
+                        let c_prev_s = c_cur.get(s).map(Vec::as_slice);
+                        let th_s = prev_fct.get(s).and_then(Option::as_ref).map_or(0.5, |f| f.cfl_theta(dt, pres_s, c_prev_s));
                         if let Some(slot) = sp_fct_theta.get_mut(s) {
                             *slot = th_s;
                         }
@@ -3321,7 +3351,59 @@ fn solve_electrophoresis_coupled(
                         }
                         let prescribed = cur_prescribed.get(s).map(Vec::as_slice).unwrap_or_default();
                         let free_sys = FreeSystem::build(&lhs, prescribed);
-                        let u_ho = if free_sys.a_ff.n == 0 {
+                        let c_new = if integrator == TimeIntegrator::Fct {
+                            let fct_cur = FctOperator::build(&m_mat, &a_mat);
+                            let th_s = sp_fct_theta.get(s).copied().unwrap_or(0.5);
+                            let lhs_lo = fct_cur.low_order_lhs(th_s * dt);
+                            let fs_lo = FreeSystem::build(&lhs_lo, prescribed);
+                            let pre_lo = if fs_lo.a_ff.n > 0 { Some(Preconditioner::ilu0(&fs_lo.a_ff)?) } else { None };
+                            // Try fast Galerkin ILU(0) first; fall back to the strictly diagonally
+                            // dominant M-matrix `ILU(0)(M_L + θ Δt L)` if high local Cr causes
+                            // skew-advection pivot blowup.
+                            let u_ho = if let Some(p_lo) = &pre_lo {
+                                let b_f = free_sys.reduced_rhs(&lhs, &mc_prev, prescribed);
+                                let init_x = || -> Vec<f64> {
+                                    free_sys.free_to_node.iter().map(|&i| c_cur.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect()
+                                };
+                                let mut x_f = init_x();
+                                let stats = match Preconditioner::ilu0(&free_sys.a_ff)
+                                    .and_then(|p_ho| solve_gmres(&free_sys.a_ff, &p_ho, &b_f, &mut x_f, gmres_opts))
+                                {
+                                    Ok(st) => st,
+                                    Err(Error::NotConverged(_)) => {
+                                        x_f = init_x();
+                                        solve_gmres(&free_sys.a_ff, p_lo, &b_f, &mut x_f, gmres_opts)?
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                if let Some(it) = total_gmres.get_mut(s) {
+                                    *it += stats.iterations;
+                                }
+                                free_sys.expand(&x_f, prescribed)
+                            } else {
+                                free_sys.expand(&[], prescribed)
+                            };
+                            let fct_prev_ref = prev_fct.get(s).and_then(Option::as_ref).unwrap_or(&fct_cur);
+                            let fp_s = sp_f_prev_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
+                            let fn_s = sp_f_next_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
+                            let rhs_corr = fct_limited_rhs(&fct_cur, fct_prev_ref, c_a, &u_ho, fp_s, fn_s, dt, th_s, prescribed);
+                            let c_lim = if let Some(pre) = &pre_lo {
+                                let b_f = fs_lo.reduced_rhs(&lhs_lo, &rhs_corr, prescribed);
+                                let mut x_f: Vec<f64> =
+                                    fs_lo.free_to_node.iter().map(|&i| c_cur.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
+                                let stats = solve_gmres(&fs_lo.a_ff, pre, &b_f, &mut x_f, gmres_opts)?;
+                                if let Some(it) = total_gmres.get_mut(s) {
+                                    *it += stats.iterations;
+                                }
+                                fs_lo.expand(&x_f, prescribed)
+                            } else {
+                                fs_lo.expand(&[], prescribed)
+                            };
+                            if let Some(slot) = last_fct.get_mut(s) {
+                                *slot = Some(fct_cur);
+                            }
+                            c_lim
+                        } else if free_sys.a_ff.n == 0 {
                             free_sys.expand(&[], prescribed)
                         } else {
                             let precond = Preconditioner::ilu0(&free_sys.a_ff)?;
@@ -3333,36 +3415,6 @@ fn solve_electrophoresis_coupled(
                                 *it += stats.iterations;
                             }
                             free_sys.expand(&x_f, prescribed)
-                        };
-
-                        let c_new = if integrator == TimeIntegrator::Fct {
-                            let fct_cur = FctOperator::build(&m_mat, &a_mat);
-                            let fct_prev_ref = prev_fct.get(s).and_then(Option::as_ref).unwrap_or(&fct_cur);
-                            let th_s = sp_fct_theta.get(s).copied().unwrap_or(0.5);
-                            let fp_s = sp_f_prev_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
-                            let fn_s = sp_f_next_rhs.get(s).map(Vec::as_slice).unwrap_or_default();
-                            let rhs_corr = fct_limited_rhs(&fct_cur, fct_prev_ref, c_a, &u_ho, fp_s, fn_s, dt, th_s, prescribed);
-                            let lhs_lo = fct_cur.low_order_lhs(th_s * dt);
-                            let fs_lo = FreeSystem::build(&lhs_lo, prescribed);
-                            let c_lim = if fs_lo.a_ff.n == 0 {
-                                fs_lo.expand(&[], prescribed)
-                            } else {
-                                let pre_lo = Preconditioner::ilu0(&fs_lo.a_ff)?;
-                                let b_f = fs_lo.reduced_rhs(&lhs_lo, &rhs_corr, prescribed);
-                                let mut x_f: Vec<f64> =
-                                    fs_lo.free_to_node.iter().map(|&i| c_cur.get(s).and_then(|v| v.get(i)).copied().unwrap_or(0.0)).collect();
-                                let stats = solve_gmres(&fs_lo.a_ff, &pre_lo, &b_f, &mut x_f, gmres_opts)?;
-                                if let Some(it) = total_gmres.get_mut(s) {
-                                    *it += stats.iterations;
-                                }
-                                fs_lo.expand(&x_f, prescribed)
-                            };
-                            if let Some(slot) = last_fct.get_mut(s) {
-                                *slot = Some(fct_cur);
-                            }
-                            c_lim
-                        } else {
-                            u_ho
                         };
 
                         let omega = if iter == 0 { 1.0 } else { ep.nonlinear.relaxation };
