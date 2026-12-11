@@ -229,6 +229,8 @@ struct CaseSpecJson {
     surface_film: f64,
     well_x_mm: f64,
     well_width_mm: f64,
+    #[serde(default = "default_amp")]
+    dna_scale: f64,
     #[serde(default = "default_plug_shape")]
     plug_shape: String,
     ions: Vec<IonSpecJson>,
@@ -405,12 +407,17 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
             GelKind::FreeSolution => (MobilityLaw::Constant { mobility: DNA_FREE_MOBILITY }, dna_agarose_diffusivity(bp, 0.2, t)),
         };
         let initial = if use_box {
-            InitialConcentration::Box { min: [x0, -0.001, -0.001], max: [x1, wid_m + 0.001, 0.001], value: 0.0005 * rel_amp, background: 0.0 }
+            InitialConcentration::Box {
+                min: [x0, -0.001, -0.001],
+                max: [x1, wid_m + 0.001, 0.001],
+                value: 0.0005 * case.dna_scale * rel_amp,
+                background: 0.0,
+            }
         } else {
             InitialConcentration::Gaussian {
                 center: [well_x, 0.5 * wid_m, 0.0],
                 sigma: [sigma, 0.0, 0.0],
-                amplitude: 0.0005 * rel_amp,
+                amplitude: 0.0005 * case.dna_scale * rel_amp,
                 background: 0.0,
             }
         };
