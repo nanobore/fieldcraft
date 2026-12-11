@@ -1615,3 +1615,130 @@ fn tr_bdf2_and_bdf2_match_closed_form_gaussian_and_coupled_buffer_equilibrium() 
         assert!(ph_max > 9.20 && ph_max < 9.70, "{integrator:?} Jovin/Laemmli pH = {ph_max:.3} out of (9.20, 9.70)");
     }
 }
+
+#[test]
+fn fct_eliminates_ghost_ripples_and_preserves_positivity_and_mass() {
+    // 1. Tier 1: under-resolved sharp 0.10 mm 100 bp pulse on a 100 um mesh (1 element wide!).
+    //    Linear FEM + TR-BDF2 sheds a visible ~6% dispersive wake; algebraic FEM-FCT (Kuzmin
+    //    2009) maintains strict positivity (c >= 0), exact mass conservation, and ZERO secondary
+    //    ghost peaks.
+    let lx = 0.030;
+    let nx = 300;
+    let v_target = 3.67e-5; // 100 bp in 6% PAGE at 20 V/cm
+    let e_field = 2000.0;
+    let mu = -v_target / e_field;
+    let d_phys = 2.0e-11;
+    let x0 = 0.0025;
+    let sig0 = 0.00010; // 100 um (1 element wide!)
+    let t_end = 400.0;
+    let dt = 2.0;
+
+    let mat = gel_material(GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 }, BufferPreset::Tg1x).unwrap();
+    let mut m = rect_channel_2d(lx, 0.002, 0.002, nx, 1, mat);
+    m.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: lx * e_field }).unwrap();
+    let ep = Electrophoresis {
+        species: vec![Species {
+            name: "dna_100bp".into(),
+            valence: -1.0,
+            diffusivity: d_phys,
+            mobility: MobilityLaw::Constant { mobility: mu },
+            initial: InitialConcentration::Gaussian { center: [x0, 0.001, 0.0], sigma: [sig0, 0.0, 0.0], amplitude: 1.0, background: 0.0 },
+            acid_base: AcidBase::Strong,
+        }],
+        transient: Some(ElectrophoresisTransient { end_time: t_end, increment: dt, theta: 0.5, frames: 5, integrator: TimeIntegrator::Fct }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::Dilute,
+        nonlinear: ElectrophoresisNonlinear::default(),
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step = Step::new("FctPulse", Procedure::Electrophoresis(ep));
+    step.boundary_conditions = bset(&["c0", "a1"]);
+    m.add_step(step, None).unwrap();
+
+    let res = solve_electrophoresis(&m, Some("FctPulse"), &Limits::default()).unwrap();
+    let sp = &res.species[0];
+    let last = sp.frames.last().unwrap();
+    let c_min = last.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(c_min >= -1.0e-9, "FEM-FCT must preserve positivity (within GMRES tol), got min = {c_min:.3e}");
+
+    let m0 = sp.mass_history[0];
+    let m1 = *sp.mass_history.last().unwrap();
+    assert!(((m1 - m0) / m0).abs() < 1.0e-4, "FEM-FCT mass drift: {m0:.6e} -> {m1:.6e}");
+
+    let x_exact = x0 + v_target * t_end;
+    let x_fct = sp.centroid_history.last().unwrap()[0];
+    assert!((x_fct - x_exact).abs() < 1.5e-4, "FEM-FCT centroid {x_fct:.5} != exact {x_exact:.5}");
+
+    // Extract centerline (y = 0) sorted by x and assert ZERO secondary local maxima (ghost bands).
+    let mut row: Vec<(f64, f64)> = res
+        .nodes
+        .iter()
+        .zip(last)
+        .filter_map(|(&lbl, &val)| {
+            let p = m.node(lbl)?;
+            (p.xyz[1].abs() < 1e-9).then_some((p.xyz[0], val))
+        })
+        .collect();
+    row.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (pk_i, pk_v) = row.iter().enumerate().fold((0usize, 0.0_f64), |(bi, bv), (i, &(_, v))| if v > bv { (i, v) } else { (bi, bv) });
+    let ghosts: Vec<(f64, f64)> = (1..row.len() - 1)
+        .filter(|&i| i.abs_diff(pk_i) >= 3 && row[i].1 > row[i - 1].1 && row[i].1 > row[i + 1].1 && row[i].1 > 1.0e-4 * pk_v)
+        .map(|i| row[i])
+        .collect();
+    assert!(ghosts.is_empty(), "FEM-FCT should produce zero ghost bands, found {ghosts:?} (peak {pk_v:.4})");
+
+    // 2. Tier 2 coupled BufferEquilibrium with FEM-FCT: strict positivity + Jovin/Laemmli pH.
+    let page = GelKind::Page { total_percent: 6.0, crosslinker_percent: 2.6 };
+    let mat2 = gel_material(page, BufferPreset::Tg1x).unwrap();
+    let mut m2 = rect_channel_3d(0.020, 0.002, 0.002, 80, 1, 1, mat2);
+    m2.add_boundary_condition("c0", BoundaryCondition::ElectricPotential { target: Target::Set("cathode".into()), value: 0.0 }).unwrap();
+    m2.add_boundary_condition("a1", BoundaryCondition::ElectricPotential { target: Target::Set("anode".into()), value: 40.0 }).unwrap();
+    let mut bcs = bset(&["c0", "a1"]);
+    let mut sp2 = Vec::new();
+    for (preset, left, right) in [(IonPreset::Chloride, 0.0, 57.7), (IonPreset::Glycinate, 192.0, 0.0), (IonPreset::Tris, 25.0, 375.0)] {
+        let sp_ion =
+            preset.species(page, InitialConcentration::Interface { axis: 0, position: 0.003, width: 0.0003, left, right }, REFERENCE_TEMPERATURE);
+        let cn = format!("{}_c", sp_ion.name);
+        let an = format!("{}_a", sp_ion.name);
+        m2.add_boundary_condition(
+            &cn,
+            BoundaryCondition::Concentration { target: Target::Set("cathode".into()), species: sp_ion.name.clone(), value: left },
+        )
+        .unwrap();
+        m2.add_boundary_condition(
+            &an,
+            BoundaryCondition::Concentration { target: Target::Set("anode".into()), species: sp_ion.name.clone(), value: right },
+        )
+        .unwrap();
+        bcs.insert(cn);
+        bcs.insert(an);
+        sp2.push(sp_ion);
+    }
+    let ep2 = Electrophoresis {
+        species: sp2,
+        transient: Some(ElectrophoresisTransient { end_time: 180.0, increment: 6.0, theta: 0.5, frames: 4, integrator: TimeIntegrator::Fct }),
+        electroosmotic: false,
+        joule_heating: false,
+        temperature: REFERENCE_TEMPERATURE,
+        coupling: CouplingMode::BufferEquilibrium { diffusion_potential: true, background_conductivity: false },
+        nonlinear: ElectrophoresisNonlinear { max_iterations: 12, tolerance: 1e-4, relaxation: 0.6 },
+        thermal_coupling: None,
+        detectors: Vec::new(),
+    };
+    let mut step2 = Step::new("LaemmliFct", Procedure::Electrophoresis(ep2));
+    step2.boundary_conditions = bcs;
+    m2.add_step(step2, None).unwrap();
+
+    let res2 = solve_electrophoresis(&m2, Some("LaemmliFct"), &Limits::default()).unwrap();
+    for sr in &res2.species {
+        let min_v = sr.frames.last().unwrap().iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(min_v >= -1.0e-10, "Tier 2 FCT species `{}` went negative: {min_v:.3e}", sr.name);
+    }
+    let ph_end = res2.ph_frames.last().unwrap();
+    let ph_max = ph_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!(ph_max > 9.20 && ph_max < 9.70, "FCT Jovin/Laemmli pH = {ph_max:.3} out of (9.20, 9.70)");
+}

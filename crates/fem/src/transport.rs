@@ -444,6 +444,32 @@ impl<'a> TransportElement<'a> {
         mobility: impl Fn(f64) -> f64,
         eof: f64,
     ) -> Result<(Matrix, Matrix)> {
+        self.advection_diffusion_inner(diffusivity, phi, nodal_alpha, mobility, eof, true)
+    }
+
+    /// Pure Galerkin consistent mass matrix `M_C` (symmetric) and advection–diffusion operator `A`
+    /// without SUPG streamline perturbation (`τ = 0`), used by algebraic Flux-Corrected Transport
+    /// (FEM-FCT, Kuzmin 2009).
+    pub fn advection_diffusion_galerkin_with_alpha(
+        &self,
+        diffusivity: f64,
+        phi: &[f64],
+        nodal_alpha: Option<&[f64]>,
+        mobility: impl Fn(f64) -> f64,
+        eof: f64,
+    ) -> Result<(Matrix, Matrix)> {
+        self.advection_diffusion_inner(diffusivity, phi, nodal_alpha, mobility, eof, false)
+    }
+
+    fn advection_diffusion_inner(
+        &self,
+        diffusivity: f64,
+        phi: &[f64],
+        nodal_alpha: Option<&[f64]>,
+        mobility: impl Fn(f64) -> f64,
+        eof: f64,
+        use_supg: bool,
+    ) -> Result<(Matrix, Matrix)> {
         let n = self.nodes();
         if phi.len() != n {
             return Err(Error::Invalid(format!("{} potentials for a {n}-node element", phi.len())));
@@ -458,7 +484,7 @@ impl<'a> TransportElement<'a> {
         }
         let mut mass = Matrix::zeros(n);
         let mut op = Matrix::zeros(n);
-        let needs_laplacian = self.basis.degree() >= 2;
+        let needs_laplacian = use_supg && self.basis.degree() >= 2;
         for p in self.mass.points() {
             let (vals, grads, laps, w) = if needs_laplacian {
                 let s2 = self.basis.eval2(p.xi);
@@ -495,7 +521,7 @@ impl<'a> TransportElement<'a> {
             let mu = mu_base * alpha_q + eof;
             let v = [mu * e[0], mu * e[1], mu * e[2]];
             let v_mag = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            let tau = if v_mag > 0.0 {
+            let tau = if use_supg && v_mag > 0.0 {
                 let s_dir = [v[0] / v_mag, v[1] / v_mag, v[2] / v_mag];
                 let sum_abs: f64 = g_vals.iter().map(|gi| (s_dir[0] * gi[0] + s_dir[1] * gi[1] + s_dir[2] * gi[2]).abs()).sum();
                 if sum_abs > 0.0 {

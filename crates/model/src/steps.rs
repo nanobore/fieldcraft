@@ -198,6 +198,12 @@ pub enum TimeIntegrator {
     /// advection-dominated DNA band transport and sharp ITP fronts (Bank et al., *IEEE Trans.
     /// CAD* 4:436–451, 1985; Hosea & Shampine, *Appl. Numer. Math.* 20:21–37, 1996).
     TrBdf2,
+    /// Linearized algebraic Flux-Corrected Transport (FEM-FCT) with Zalesak nodal flux limiting
+    /// and automatic CFL-safe implicitness (Kuzmin, *J. Comput. Phys.* 228:2517–2534, 2009;
+    /// Zalesak, *J. Comput. Phys.* 31:335–362, 1979). Guarantees strict positivity (`c >= 0`),
+    /// exact mass conservation, and zero spurious dispersive ghost bands even on under-resolved
+    /// stacked peaks and sharp ITP fronts.
+    Fct,
 }
 
 impl TimeIntegrator {

@@ -426,7 +426,8 @@ fn solve_json_case(spec: &StudySpecFile, case: &CaseSpecJson) -> Result<(Model, 
         "theta" | "trapezoidal" | "cn" => TimeIntegrator::Theta,
         "bdf2" => TimeIntegrator::Bdf2,
         "tr_bdf2" | "tr-bdf2" | "trbdf2" => TimeIntegrator::TrBdf2,
-        other => return Err(format!("unknown time integrator `{other}` (expected theta, bdf2, or tr_bdf2)").into()),
+        "fct" | "fem_fct" | "fem-fct" => TimeIntegrator::Fct,
+        other => return Err(format!("unknown time integrator `{other}` (expected theta, bdf2, tr_bdf2, or fct)").into()),
     };
     let ep = Electrophoresis {
         species,
